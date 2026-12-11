@@ -1,6 +1,13 @@
+import { CommentEditorSubmitExtension } from '@blocknote/core/comments';
 import { MantineProvider } from '@mantine/core';
 import { announce } from '@react-aria/live-announcer';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import fetchMock from 'fetch-mock';
 import { PropsWithChildren } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +16,15 @@ import { DocsBlockNoteEditor } from '@/docs/doc-editor/types';
 import { Doc, useDocStore } from '@/docs/doc-management';
 import { useDocSearchFilterStore } from '@/docs/doc-search/stores/useDocSearchFilterStore';
 import { AppWrapper } from '@/tests/utils';
+
+vi.mock('@/features/auth', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/features/auth')>();
+
+  return {
+    ...actual,
+    useAuth: () => ({ user: { id: 'current-user' } }),
+  };
+});
 
 const Wrapper = ({ children }: PropsWithChildren) => (
   <AppWrapper>
@@ -104,6 +120,7 @@ const renderSearch = async ({
   isEditable = true,
   trigger = '/',
   blockId = BLOCK_ID,
+  isCommentEditor = false,
 } = {}) => {
   const updateInlineContent = vi.fn();
   const contentRef = vi.fn();
@@ -119,6 +136,11 @@ const renderSearch = async ({
     isEditable,
     focus,
     insertInlineContent,
+    // A comment editor is told apart by the extension submitting the comment
+    getExtension: (extension: unknown) =>
+      isCommentEditor && extension === CommentEditorSubmitExtension
+        ? {}
+        : undefined,
     // Used to find the block containing the search
     transact: (callback: (tr: unknown) => unknown) =>
       callback({
@@ -214,6 +236,16 @@ describe('Search', () => {
     });
     expect(contentRef).toHaveBeenCalledWith(null);
     expect(focus).toHaveBeenCalled();
+  });
+
+  it('keeps the focus in the input when a result is pressed', async () => {
+    await renderSearch();
+
+    // fireEvent returns false when the default action is prevented
+    expect(fireEvent.mouseDown(await screen.findByText('First result'))).toBe(
+      false,
+    );
+    expect(screen.getByRole('combobox')).toHaveFocus();
   });
 
   it('ignores a selection when the editor is not editable', async () => {
@@ -335,7 +367,7 @@ describe('Search with the "@" trigger', () => {
   afterEach(() => {
     // The globals stay stubbed until the component is unmounted, as the
     // list may still re-render once the users are loaded.
-    useDocStore.setState({ currentDoc: undefined });
+    act(() => useDocStore.setState({ currentDoc: undefined }));
   });
 
   it('proposes the users and the docs in two sections', async () => {
@@ -568,6 +600,23 @@ describe('Search with the "@" trigger', () => {
     expect(fetchMock.callHistory.calls(MENTION_URL)).toHaveLength(0);
   });
 
+  it('inserts the mention without notifying the user in a comment', async () => {
+    const { updateInlineContent } = await renderSearch({
+      trigger: '@',
+      isCommentEditor: true,
+    });
+
+    fireEvent.click(await screen.findByText('Mehdi Benali'));
+
+    expect(updateInlineContent).toHaveBeenCalledWith({
+      type: 'userMentionInline',
+      props: { userId: 'user-2', fullName: 'Mehdi Benali' },
+    });
+    // Notified by the thread store once the comment is saved
+    expect(fetchMock.callHistory.calls(MENTION_URL)).toHaveLength(0);
+    expect(mockToast).not.toHaveBeenCalled();
+  });
+
   it('still links a doc', async () => {
     const { updateInlineContent } = await renderSearch({ trigger: '@' });
 
@@ -633,12 +682,17 @@ describe('Search with the "@" trigger', () => {
     fireEvent.input(screen.getByRole('combobox'), {
       target: { value: 'meh' },
     });
+    // The comment composers close on an Escape reaching the document
+    const onDocumentKeyDown = vi.fn();
+    document.addEventListener('keydown', onDocumentKeyDown);
     fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' });
+    document.removeEventListener('keydown', onDocumentKeyDown);
 
     expect(updateInlineContent).toHaveBeenCalledWith({
       type: 'mentionSearchInline',
       props: { disabled: true },
     });
     expect(insertInlineContent).toHaveBeenCalledWith(['@meh']);
+    expect(onDocumentKeyDown).not.toHaveBeenCalled();
   });
 });

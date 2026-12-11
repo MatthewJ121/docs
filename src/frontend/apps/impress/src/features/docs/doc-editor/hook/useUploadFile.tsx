@@ -1,5 +1,5 @@
 import { Block } from '@blocknote/core';
-import { VariantType } from '@gouvfr-lasuite/ui-components';
+import { VariantType, useToastProvider } from '@gouvfr-lasuite/ui-components';
 import { announce } from '@react-aria/live-announcer';
 import { captureException } from '@sentry/nextjs';
 import { useCallback, useEffect } from 'react';
@@ -7,7 +7,6 @@ import { useTranslation } from 'react-i18next';
 
 import { APIError, backendUrl } from '@/api';
 import { useConfig } from '@/core';
-import { useToast } from '@/hooks';
 import { formatFileSize } from '@/utils';
 import { isSafeUrl } from '@/utils/url';
 
@@ -46,7 +45,7 @@ const fileTextAlignment = (props: object): TextAlignment => {
 
 export const useUploadFile = (docId: string) => {
   const { t } = useTranslation();
-  const { toast } = useToast();
+  const { toast } = useToastProvider();
   const { data: config } = useConfig();
   const { mutateAsync: createDocAttachment } = useCreateDocAttachment();
 
@@ -143,24 +142,19 @@ export const useUploadStatus = (editor: DocsBlockNoteEditor) => {
       try {
         const information = t('Analyzing the file');
 
-        editor.replaceBlocks(
-          [block.id],
-          [
-            {
-              type: 'uploadLoader',
-              props: {
-                information,
-                type: 'loading',
-                blockUploadName,
-                blockUploadType,
-                blockUploadUrl,
-                blockUploadShowPreview,
-                blockUploadCaption,
-                blockUploadTextAlignment,
-              },
-            },
-          ],
-        );
+        editor.updateBlock(block.id, {
+          type: 'uploadLoader',
+          props: {
+            information,
+            type: 'loading',
+            blockUploadName,
+            blockUploadType,
+            blockUploadUrl,
+            blockUploadShowPreview,
+            blockUploadCaption,
+            blockUploadTextAlignment,
+          },
+        });
 
         // Only the user who uploaded the file hears it, not the collaborators
         // nor a page reload.
@@ -182,13 +176,17 @@ export const useUploadStatus = (editor: DocsBlockNoteEditor) => {
       return;
     }
 
-    const imagesBlocks = editor.document.filter(
-      (block) =>
-        block.type === 'image' && block.props.url.includes(ANALYZE_URL),
-    );
+    // Depth-first: an image can be nested in a column or another block
+    const imagesBlocks: Block[] = [];
+    editor.forEachBlock((block) => {
+      if (block.type === 'image' && block.props.url.includes(ANALYZE_URL)) {
+        imagesBlocks.push(block as Block);
+      }
+      return true;
+    });
 
     imagesBlocks.forEach((block) => {
-      replaceBlockWithUploadLoader(block as Block);
+      replaceBlockWithUploadLoader(block);
     });
   }, [editor, replaceBlockWithUploadLoader]);
 

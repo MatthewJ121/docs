@@ -11,7 +11,8 @@ export const BROWSERS: BrowserName[] = ['chromium', 'webkit', 'firefox'];
 
 export const CONFIG = {
   AI_BOT: {
-    name: 'Docs AI',
+    // No default name: the frontend shows a translated "Docs AI"
+    name: null as string | null,
     color: '#8bc6ff',
   },
   AI_FEATURE_ENABLED: false,
@@ -45,6 +46,7 @@ export const CONFIG = {
     ['es-es', 'Español'],
   ],
   LANGUAGE_CODE: 'en-us',
+  POSTHOG_CAPTURE_PAGEVIEW: true,
   POSTHOG_HOST: 'https://eu.i.posthog.com',
   POSTHOG_KEY: null,
   REACTIONS_MAX_PER_COMMENT: 15,

@@ -16,6 +16,91 @@ the following command inside your docker container:
 
 ## [Unreleased]
 
+- To move from ProConnect to accounts, `python manage.py migrate_users_to_accounts`
+  replaces the ProConnect subs of the users by accounts subs (django-lasuite,
+  settings `OIDC_OP_USERS_IMPORT_ENDPOINT` and `OIDC_OP_URL`). Docs leaves out
+  the inactive users, and merges each user whose accounts sub is already held by
+  another user, as the "Merge into another user" admin action does but without
+  emailing the person: into that holder when it is active, which keeps the sub;
+  otherwise the inactive holder is merged into the user, which takes the sub.
+  The users logged as `email_conflict` need nothing: their first login through
+  accounts finds them by email (`OIDC_FALLBACK_TO_EMAIL_FOR_IDENTIFICATION`)
+  and stores their accounts sub. Run it as follows:
+  1. `--dry-run` first, and read the warnings and the counts.
+  2. In the admin, merge the active users sharing an email (duplicate email
+     filter): a dry run cannot see that the second one will be an
+     `email_conflict` once accounts created the first one.
+  3. Run it without `--dry-run`, then again: a second run must only report the
+     email conflicts.
+- The frontend container can send a Content-Security-Policy with the pages:
+  set `FRONTEND_CSP_POLICY` from the base policy of
+  [the frontend container variables](documentation/env.md#impress-frontend-container)
+  with the hosts of your instance (in `frontend.envVars` with the helm chart).
+  It is sent report-only first: check the browser console for violations,
+  then enforce it with `FRONTEND_CSP_MODE=enforce` (quote `"off"` in YAML).
+  The image now renders its nginx configuration into `/tmp` at startup, from
+  `/docker-entrypoint.sh`: keep it when you override the entrypoint or the
+  command of the container, and keep `/tmp` writable.
+
+- The backend now sends its PostHog events under the user id, as the frontend
+  does, instead of the email. Once deployed, run
+  `python manage.py posthog_alias_emails` (`--dry-run` to count the users
+  first) to merge the PostHog person keyed by the email of each user into the
+  one keyed by their id; run it again if it reports aliases it could not send.
+  PostHog only reports a refused merge as an ingestion warning: check them,
+  and that the `doc_created` events of a user now show on the person holding
+  their `$pageview`. PostHog insights filtering backend events on an email
+  `distinct_id` must filter on the `email` person property instead.
+
+## [6.1.1] - 2026-11-24
+
+- The Celery worker container is no longer probed with `celery inspect ping`.
+  The worker touches a heartbeat file from its event loop and creates a ready
+  file once it consumes from the broker: the helm chart checks the first with
+  its liveness probe and the second with a new startup probe, and drops the
+  readiness probe. Both files live in `/tmp` by default
+  (`WORKER_HEARTBEAT_FILE`, `WORKER_READY_FILE`): with a read-only root
+  filesystem mount an `emptyDir` there, and if you move them, change the
+  probe commands (`backend.celery.probes`) accordingly. A probe overridden in
+  your own values keeps working, as the worker still answers `inspect ping`.
+  The other way round, an older worker image (`backend.image.tag` pinned)
+  writes neither file, so the kubelet restarts it in a loop: upgrade the image
+  with the chart, or set `backend.celery.probes.startup` to `null` and
+  `backend.celery.probes.liveness` back to the `inspect ping` probe of the
+  previous chart version.
+- The migration `0037_normalize_stored_emails` strips the emails of users and
+  invitations and lowercases their ASCII letters, so that they are matched
+  exactly. It keeps only the most recent invitation of a document per email
+  and cannot restore the original case when reverted. Accounts whose emails
+  only differed by case are kept and now share an email: list them with the
+  "duplicate email" filter of the users admin, then merge or deactivate them
+  from there.
+- `GET /api/v1.0/config/` is no longer throttled, so
+  `API_CONFIG_THROTTLE_RATE` is no longer read: you can remove it from your
+  environment. Its answer now carries `Cache-Control: public, max-age=300`
+  (`API_CONFIG_CACHE_MAX_AGE`), so a change of the configuration can take up
+  to 5 minutes to reach a browser.
+- **Set `NUM_PROXIES` in every environment before deploying this release.**
+  It is the number of reverse proxies in front of the backend (ingress, load
+  balancer...). It has no default and the Helm chart does not set it, as it
+  differs per deployment. The throttles then key anonymous requests on the
+  client address the proxies append to `X-Forwarded-For`. Left unset, the
+  whole header is used as before, and a client can vary it to escape its
+  limit.
+- Anonymous visitors get a `docs_anonymous_id` cookie (signed, HttpOnly,
+  Secure, SameSite=Lax, kept for the browser session) holding a random id,
+  which the throttles use instead of their IP address. It is only set on API
+  responses to anonymous visitors that do not have it yet. The backend
+  refuses it `ANONYMOUS_ID_COOKIE_MAX_AGE` seconds after it was signed (24
+  hours by default) and issues a new one. As a client can drop the cookie to
+  get a new id, an IP address is also limited, in anonymous requests, to
+  `API_ANONYMOUS_ADDRESS_THROTTLE_FACTOR` times the rate of each endpoint (10
+  by default, at least 1). This ceiling relies on the client address: until
+  `NUM_PROXIES` is set, it has no effect on a client that varies
+  `X-Forwarded-For`.
+
+## [6.1.0] - 2026-11-12
+
 - The collaboration server reads the abilities of a caller from the new
   `GET /api/v1.0/documents/{id}/abilities/` endpoint instead of
   `GET /api/v1.0/documents/{id}/`. A backend without that endpoint answers
@@ -37,6 +122,19 @@ the following command inside your docker container:
     easy_thumbnails_source;
   DELETE FROM django_migrations WHERE app = 'easy_thumbnails';
   ```
+- The image of the collaboration server (`lasuite/impress-yhub`) is now based
+  on a distroless image: it has no shell (`/bin/sh`), no `yarn` and no
+  entrypoint script. A command you override (`yhub.command`, `yhub.args`,
+  `yhub.initDb.command` in the helm chart) must call `node` directly, which is
+  on the `PATH`. The `init-db` job of the chart now runs
+  `node dist/init-db.js`, which retries the schema script like the shell loop
+  did and reads the same `yhub.initDb.retries` and
+  `yhub.initDb.retryDelaySeconds`. With docker compose, the schema step is now
+  `docker compose run --rm yhub node dist/init-db.js --attempts=1`:
+  `yarn init-db` fails with `exec: "yarn": executable file not found in
+  $PATH`. The new chart needs the new image and the other way round: upgrade
+  the chart and `yhub.image.tag` together, or the job fails on a missing
+  `dist/init-db.js` or a missing `/bin/sh`.
 
 ## [v6.0.2] - 2026-10-21
 
@@ -44,9 +142,10 @@ the following command inside your docker container:
   script again before starting it.** It adds the `yhub_ydoc_versions_v1`
   table, without which every hard deletion of a document fails, and two
   indexes. The helm chart's `init-db` job does it on sync (`yhub.initDb`); with
-  docker compose, `make migrate-yhub`. Each index build holds a SHARE lock on
-  its table, which pauses compaction for a few seconds per million rows: run it
-  in a quiet moment.
+  docker compose, `docker compose run --rm yhub yarn init-db` (`node
+  dist/init-db.js` once the image is distroless, see above). Each index build
+  holds a SHARE lock on its table, which pauses compaction for a few seconds
+  per million rows: run it in a quiet moment.
 - Redis 6.2 or later (or Valkey) is now required by the collaboration server.
 - Roll its workers before its servers when they are deployed apart
   (`yhub.worker.enabled`). The other order is harmless: a stale entry in a
@@ -106,7 +205,8 @@ upgrade, in the order they are done, and end with the API changes.
 
 - ⚠️ **Its schema is not created when it starts.** The server never runs DDL:
   run the script it ships, `yarn init-db` (`node
-  node_modules/@y/hub/bin/init-db.js` in the image), once before starting it
+  node_modules/@y/hub/bin/init-db.js` in the image; `node dist/init-db.js`
+  once the image is distroless, see above), once before starting it
   and again after every upgrade that adds a table. It creates the database when
   it is missing, and it is idempotent, so re-running it is always safe. The
   helm chart runs it as a job (`yhub.initDb`, on by default), next to the
@@ -370,7 +470,7 @@ https://github.com/suitenumerique/docs/blob/f24b047a7cc146411412bf759b5b5248a45c
 More information about the changes in the design system can be found here:
   - https://suitenumerique.github.io/cunningham/storybook/?path=/docs/migrating-from-v3-to-v4--docs
   - https://github.com/suitenumerique/docs/pull/1605
-  - https://github.com/suitenumerique/docs/blob/main/docs/theming.md
+  - https://github.com/suitenumerique/docs/blob/main/documentation/customization.md
 
 - If you were using the `THEME_CUSTOMIZATION_FILE_PATH` and have overridden the header logo, you need to update your customization file to follow the new structure of the header, it is now: 
   ```json
@@ -389,12 +489,12 @@ More information about the changes in the design system can be found here:
 
 ## [3.3.0] - 2025-05-22
 
-⚠️ For some advanced features (ex: Export as PDF) Docs relies on XL packages from BlockNote. These are licenced under AGPL-3.0 and are not MIT compatible. You can perfectly use Docs without these packages by setting the environment variable `PUBLISH_AS_MIT` to true. That way you'll build an image of the application without the features that are not MIT compatible. Read the [environment variables documentation](/docs/env.md) for more information.
+⚠️ For some advanced features (ex: Export as PDF) Docs relies on XL packages from BlockNote. These are licenced under AGPL-3.0 and are not MIT compatible. You can perfectly use Docs without these packages by setting the environment variable `PUBLISH_AS_MIT` to true. That way you'll build an image of the application without the features that are not MIT compatible. Read the [environment variables documentation](documentation/env.md) for more information.
 
 The footer is now configurable from a customization file. To override the default one, you can
 use the `THEME_CUSTOMIZATION_FILE_PATH` environment variable to point to your customization file.
 The customization file must be a JSON file and must follow the rules described in the
-[theming documentation](docs/theming.md).
+[theming documentation](documentation/customization.md).
 
 ## [3.0.0] - 2025-03-28
 

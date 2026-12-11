@@ -1,6 +1,7 @@
 import clsx from 'clsx';
 import { PropsWithChildren, useEffect, useState } from 'react';
-import { css } from 'styled-components';
+import { useTranslation } from 'react-i18next';
+import { css, keyframes } from 'styled-components';
 
 import { Box } from '@/components';
 import { DocHeader } from '@/docs/doc-header/';
@@ -12,13 +13,13 @@ import {
 } from '@/docs/doc-management';
 import { useAuth } from '@/features/auth/';
 import { SkeletonEditorCore, useSkeletonStore } from '@/features/skeletons';
-import { useSkeletonFadeOut } from '@/features/skeletons/hooks/useFadeOut';
 import { useAnalytics } from '@/libs';
 import { useResponsiveStore } from '@/stores';
 
 import { useCollaboration } from '../hook/useCollaboration';
 
 import { BlockNoteEditor, BlockNoteReader } from './BlockNoteEditor';
+import { DocEditorErrorBoundary } from './DocEditorErrorBoundary';
 
 const DOCS_EDITOR_CLASS = '--docs--doc-editor';
 
@@ -138,16 +139,18 @@ interface DocCoreEditorProps {
   readOnly: boolean;
 }
 
-export const DocCoreEditor = ({ doc, readOnly }: DocCoreEditorProps) => {
-  const { provider, isReady } = useProviderStore();
-  const isProviderReady = isReady && provider;
-  const showContent = !!(isProviderReady && provider?.roomname === doc.id);
-  const { skeletonVisible, isFadingOut } = useSkeletonFadeOut(showContent);
+const editorFadeIn = keyframes`
+  from { opacity: 0; }
+  to { opacity: 1; }
+`;
 
-  if (skeletonVisible || !isProviderReady || provider?.roomname !== doc.id) {
+export const DocCoreEditor = ({ doc, readOnly }: DocCoreEditorProps) => {
+  const { t } = useTranslation();
+  const { provider, isReady } = useProviderStore();
+
+  if (!isReady || !provider || provider.roomname !== doc.id) {
     return (
       <SkeletonEditorCore
-        isFadingOut={isFadingOut}
         $css={css`
           padding-top: 0px;
         `}
@@ -155,14 +158,38 @@ export const DocCoreEditor = ({ doc, readOnly }: DocCoreEditorProps) => {
     );
   }
 
-  if (readOnly) {
-    return (
-      <BlockNoteReader
-        initialContent={provider.doc.getXmlFragment('document-store')}
-        docId={doc.id}
-      />
-    );
-  }
+  // Without the history, only the owner can bring the document back.
+  const errorDescription = doc.abilities.versions_list
+    ? undefined
+    : t('Please contact the document owner to restore a previous version.', {
+        description:
+          'Shown in place of a document that cannot be displayed, to a user who cannot see its versions',
+      });
 
-  return <BlockNoteEditor doc={doc} provider={provider} />;
+  // Fade In the editor content when it becomes ready
+  return (
+    <Box
+      $height="100%"
+      $css={css`
+        animation: ${editorFadeIn} 150ms ease-in-out;
+      `}
+    >
+      {/* Keyed by document: this component stays mounted when navigating from
+          one document to another, and the next one deserves a new try. */}
+      <DocEditorErrorBoundary
+        key={doc.id}
+        description={errorDescription}
+        retryOnUpdateOf={provider.doc}
+      >
+        {readOnly ? (
+          <BlockNoteReader
+            initialContent={provider.doc.getXmlFragment('document-store')}
+            docId={doc.id}
+          />
+        ) : (
+          <BlockNoteEditor doc={doc} provider={provider} />
+        )}
+      </DocEditorErrorBoundary>
+    </Box>
+  );
 };

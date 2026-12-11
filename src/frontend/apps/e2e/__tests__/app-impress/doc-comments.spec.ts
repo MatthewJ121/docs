@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { Page, expect, test } from '@playwright/test';
 
 import { createDoc, getOtherBrowserName, verifyDocName } from './utils-common';
 import {
@@ -14,6 +14,13 @@ import {
 } from './utils-share';
 import { logOut } from './utils-signin';
 import { createRootSubPage } from './utils-sub-pages';
+
+// The reaction picker is a virtualized Frimousse list: search the emoji
+// before clicking it, as it may not be rendered yet.
+const pickReaction = async (page: Page, label: string) => {
+  await page.getByRole('searchbox', { name: 'Search' }).fill(label);
+  await page.getByRole('gridcell', { name: label, exact: true }).click();
+};
 
 test.beforeEach(async ({ page }) => {
   await page.goto('/');
@@ -41,10 +48,30 @@ test.describe('Doc Comments', () => {
 
     // We add a comment with the first user
     const editor = await writeInEditor({ page, text: 'Hello World' });
-    await editor.getByText('Hello').selectText();
+
+    // We comment a sentence ending with a doc link, its comment is only kept
+    // in Yjs by InlineNodeCommentsExtension
+    await writeInEditor({ page, text: 'Link to ' });
+    await page.keyboard.press('@');
+    await page
+      .locator("span[data-inline-content-type='mentionSearchInline'] input")
+      .fill(docTitle);
+    await page.locator('.quick-search-container').getByText(docTitle).click();
+    await expect(
+      editor.locator('.--docs--interlinking-link-inline-content'),
+    ).toContainText(docTitle);
+    await page.keyboard.press('End');
+    await page.keyboard.press('Shift+Home');
     await page.getByRole('button', { name: 'Add comment' }).click();
 
     const thread = page.locator('.bn-thread');
+    await thread.getByRole('paragraph').first().fill('Doc link comment');
+    await thread.locator('[data-test="save"]').click();
+    await expect(thread.getByText('Doc link comment').first()).toBeHidden();
+
+    await editor.getByText('Hello').selectText();
+    await page.getByRole('button', { name: 'Add comment' }).click();
+
     await thread.getByRole('paragraph').first().fill('This is a comment');
     await thread.locator('[data-test="save"]').click();
     await expect(thread.getByText('This is a comment').first()).toBeHidden();
@@ -56,7 +83,7 @@ test.describe('Doc Comments', () => {
 
     // We add a reaction with the first user
     await thread.locator('[data-test="addreaction"]').first().click();
-    await page.getByRole('button', { name: '👍' }).click();
+    await pickReaction(page, 'Thumbs up');
 
     await expect(
       thread
@@ -78,12 +105,23 @@ test.describe('Doc Comments', () => {
     });
 
     const otherEditor = otherPage.locator('.ProseMirror');
+
+    // The second user loads the doc from Yjs, the doc link keeps its comment.
+    // The threads are loaded after the document.
+    await expect(
+      otherEditor.locator('.bn-thread-mark').filter({
+        has: otherPage.locator('.--docs--interlinking-link-inline-content'),
+      }),
+    ).toHaveCSS('background-color', /color\(srgb\s+[\d\s.]+\s+\/\s+0\.4\)/, {
+      timeout: 10000,
+    });
+
     await otherEditor.getByText('Hello').click();
     const otherThread = otherPage.locator('.bn-thread');
 
     await otherThread.getByText('This is a comment').first().hover();
     await otherThread.locator('[data-test="addreaction"]').first().click();
-    await otherPage.getByRole('button', { name: '👍' }).click();
+    await pickReaction(otherPage, 'Thumbs up');
 
     // We check that the comment made by the first user is visible for the second user
     await expect(
@@ -94,12 +132,31 @@ test.describe('Doc Comments', () => {
     ).toBeVisible();
     await expect(otherThread.locator('.bn-comment-reaction')).toHaveText('👍2');
 
-    // We add a comment with the second user
+    // We add a comment with the second user, mentioning the first one
     await otherThread
       .getByRole('paragraph')
       .last()
       .fill('This is a comment from the other user');
+    await otherPage.keyboard.press('End');
+    await otherPage.keyboard.type(' ');
+    await otherPage.keyboard.press('@');
+    await otherPage
+      .getByRole('combobox', { name: 'Search for a person or a document' })
+      .fill(browserName);
+    await otherPage
+      .getByRole('group', { name: 'Mention a person' })
+      .getByRole('option')
+      .filter({ hasText: new RegExp(browserName, 'i') })
+      .click();
+
+    // The mentioned user is notified once the comment is saved
+    const responseMention = otherPage.waitForResponse(
+      (response) =>
+        response.url().includes('/mention/') &&
+        response.request().method() === 'POST',
+    );
     await otherThread.locator('[data-test="save"]').click();
+    expect((await responseMention).status()).toBe(201);
 
     // We check that the second user can see the comment he just made
     await expect(
@@ -125,6 +182,9 @@ test.describe('Doc Comments', () => {
     await expect(
       thread.getByText(`${process.env.FIRST_NAME} ${otherBrowserName}`).first(),
     ).toBeVisible();
+    await expect(
+      thread.locator('.--docs--user-mention-inline-content'),
+    ).toContainText(new RegExp(browserName, 'i'));
 
     await cleanup();
   });
@@ -155,7 +215,7 @@ test.describe('Doc Comments', () => {
 
     // We add a reaction with the first user
     await thread.locator('[data-test="addreaction"]').first().click();
-    await page.getByRole('button', { name: '👍' }).click();
+    await pickReaction(page, 'Thumbs up');
 
     await expect(thread.locator('.bn-comment-reaction')).toHaveText('👍1');
 

@@ -2,25 +2,11 @@ import * as Sentry from '@sentry/nextjs';
 import { NextPageContext } from 'next';
 import NextError from 'next/error';
 import { ReactElement } from 'react';
-import { useTranslation } from 'react-i18next';
 
-import error_img from '@/assets/icons/error-planetes.png';
-import { ErrorPage } from '@/components';
+import { UnexpectedErrorPage } from '@/components';
 import { PageLayout } from '@/layouts';
 
-const Error = () => {
-  const { t } = useTranslation();
-
-  return (
-    <ErrorPage
-      image={error_img}
-      description={t('An unexpected error occurred.', {
-        description: 'Generic error page title and message',
-      })}
-      showReload
-    />
-  );
-};
+const Error = () => <UnexpectedErrorPage />;
 
 Error.getInitialProps = async (contextData: NextPageContext) => {
   const { res, err, asPath, pathname, query } = contextData;

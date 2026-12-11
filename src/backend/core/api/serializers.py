@@ -6,7 +6,6 @@ from os.path import splitext
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
 from django.utils.functional import lazy
 from django.utils.text import slugify
 from django.utils.translation import gettext_lazy as _
@@ -51,21 +50,23 @@ class UserSerializer(serializers.ModelSerializer):
             "is_first_connection",
         ]
 
+    @staticmethod
+    def _get_name_fallback(instance):
+        """
+        Build a name from the email or the id of the user. The admin email is
+        left out: it is a login, and other users see this name. The id is also
+        used when the email gives an empty slug (no ASCII letter or digit).
+        """
+        email = instance.email or str(instance.id)
+        return slugify(email.split("@")[0]) or str(instance.id)
+
     def get_full_name(self, instance):
         """Return the full name of the user."""
-        if not instance.full_name:
-            email = instance.email.split("@")[0]
-            return slugify(email)
-
-        return instance.full_name
+        return instance.full_name or self._get_name_fallback(instance)
 
     def get_short_name(self, instance):
         """Return the short name of the user."""
-        if not instance.short_name:
-            email = instance.email.split("@")[0]
-            return slugify(email)
-
-        return instance.short_name
+        return instance.short_name or self._get_name_fallback(instance)
 
 
 class UserLightSerializer(UserSerializer):
@@ -762,7 +763,7 @@ class InvitationSerializer(serializers.ModelSerializer):
             attrs["issuer"] = user
 
         if attrs.get("email"):
-            attrs["email"] = attrs["email"].lower()
+            attrs["email"] = models.normalize_email(attrs["email"])
 
         return attrs
 
@@ -770,20 +771,31 @@ class InvitationSerializer(serializers.ModelSerializer):
         """Custom validation for the role field."""
         request = self.context.get("request")
         user = getattr(request, "user", None)
-        document_id = self.context["resource_id"]
 
-        # If the role is OWNER, check if the user has OWNER access
+        # Only owners, of the document or of an ancestor, may invite owners
         if role == models.RoleChoices.OWNER:
-            if not models.DocumentAccess.objects.filter(
-                Q(user=user) | Q(team__in=user.teams),
-                document=document_id,
-                role=models.RoleChoices.OWNER,
-            ).exists():
+            document = (
+                self.instance.document
+                if self.instance
+                else models.Document.objects.annotate_user_roles(user)
+                .only("path")
+                .filter(pk=self.context["resource_id"])
+                .first()
+            )
+            if document is None or document.get_role(user) != models.RoleChoices.OWNER:
                 raise serializers.ValidationError(
                     "Only owners of a document can invite other users as owners."
                 )
 
         return role
+
+    def validate_email(self, email):
+        """Refuse to change the email on update: the issuer chose who to invite."""
+        if self.instance and models.normalize_email(email) != self.instance.email:
+            raise serializers.ValidationError(
+                _("The email of an invitation cannot be changed.")
+            )
+        return email
 
 
 class RoleSerializer(serializers.Serializer):

@@ -14,6 +14,23 @@ export const DocsEditorStyle = createGlobalStyle`
     --bn-colors-side-menu: var(
       --c--contextuals--content--semantic--neutral--tertiary
     );
+    --bn-font-family: var(
+      --c--globals--font--families--base,
+      'Inter Variable',
+      'SF Pro Display',
+      -apple-system,
+      BlinkMacSystemFont,
+      'Open Sans',
+      'Segoe UI',
+      'Roboto',
+      'Oxygen',
+      'Ubuntu',
+      'Cantarell',
+      'Fira Sans',
+      'Droid Sans',
+      'Helvetica Neue',
+      sans-serif
+    );
   }
   .bn-root .mantine-Chip-label {
     --chip-color: var(--c--contextuals--content--semantic--brand--tertiary);
@@ -23,15 +40,10 @@ export const DocsEditorStyle = createGlobalStyle`
   .bn-root {
     .bn-editor {
       height: 100%;
-      font-family:
-        'Inter Variable',
-        'SF Pro Display',
-        -apple-system,
-        BlinkMacSystemFont,
-        'Open Sans',
-        'Segoe UI',
-        'Roboto',
-        sans-serif;
+    }
+
+    .bn-default-styles {
+      font-family: var(--bn-font-family);
     }
 
     &.bn-mantine .bn-suggestion-menu-item-small {
@@ -46,7 +58,7 @@ export const DocsEditorStyle = createGlobalStyle`
     * To fix a visual bug with multi-column blocks
     * The first block in a multi-column layout had a negative margin
     * by default, causing layout issues. This rule resets the margin.
-    * Current bug Blocknote version: 0.54.0
+    * Still present in BlockNote 0.57.0
     * TODO: Check if Blocknote updates this behavior in future versions
     * and if yes, remove this rule.
     */
@@ -143,6 +155,8 @@ export const DocsEditorStyle = createGlobalStyle`
     }
     .bn-block-outer {
       border-radius: var(--c--globals--spacings--3xs);
+      /* Ensure there is space at the top when scrolling to this block */
+      scroll-margin-top: 50px;
     }
     .bn-block > .bn-block-content[data-background-color] {
       padding: var(--c--globals--spacings--3xs) var(--c--globals--spacings--3xs);
@@ -174,6 +188,43 @@ export const DocsEditorStyle = createGlobalStyle`
     blockquote {
       border-left: 4px solid var(--c--globals--colors--gray-300);
       font-style: italic;
+    }
+
+    /**
+    * Right-to-left blocks
+    * Blocks get dir="auto". BlockNote uses physical sides (quote bar,
+    * nesting margin) and justify-content for alignment: mirror them in
+    * right-to-left blocks. File blocks stay left-to-right (below), which
+    * :dir() ignores, hence their exclusion.
+    */
+    .bn-block-content:dir(rtl)[data-content-type='quote'] blockquote {
+      border-left: none;
+      border-right: 4px solid var(--c--globals--colors--gray-300);
+      padding-left: 0;
+      padding-right: 1em;
+    }
+    .bn-block-content:dir(rtl):not([data-file-block])[data-text-alignment='right'] {
+      justify-content: flex-start !important;
+    }
+    .bn-block-content:dir(rtl) ~ .bn-block-group {
+      margin-left: 0;
+      margin-right: 24px;
+    }
+
+    /**
+    * dir="auto" also reads the caption of images and files: keep their
+    * layout left-to-right so a Hebrew caption does not move the image, and
+    * let the caption take its own direction, unless it is explicitly aligned.
+    */
+    .bn-block-content[data-file-block] {
+      direction: ltr;
+    }
+    .bn-block-content[data-file-block] .bn-file-caption {
+      unicode-bidi: plaintext;
+    }
+    .bn-block-content[data-file-block]:not([data-text-alignment])
+      .bn-file-caption {
+      text-align: start;
     }
 
     /**
@@ -229,14 +280,20 @@ export const DocsEditorStyle = createGlobalStyle`
 
     /**
     * Sub-docs: BlockNote draws the node selection as an ::after overlay
-    * (translucent fill + inset ring), which is unwanted around the list.
+    * (translucent fill + inset ring). The fill is unwanted over the list, the
+    * ring is kept, around the block, to show what the keyboard would delete.
+    * Forced colors drop the box-shadow and paint the transparent outline.
     */
     .bn-block-content[data-content-type='docChildren'].ProseMirror-selectednode
       > *::after,
     .ProseMirror-selectednode
       > .bn-block-content[data-content-type='docChildren']
       > *::after {
-      content: none;
+      inset: -2px -6px;
+      background-color: transparent;
+      box-shadow: inset 0 0 0 2px var(--c--globals--colors--brand-400);
+      outline: 2px solid transparent;
+      outline-offset: -2px;
     }
 
     /**
@@ -244,6 +301,15 @@ export const DocsEditorStyle = createGlobalStyle`
     */
     .bn-block-content[data-content-type='checkListItem'] > div > input {
       accent-color: var(--c--contextuals--content--semantic--brand--secondary);
+    }
+    /**
+    * Keep the non-editable checkbox wrapper out of the vertical caret
+    * navigation, otherwise ArrowUp from the start of an item skips the item
+    * above. Remove once BlockNote ships this fix:
+    * https://github.com/TypeCellOS/BlockNote/pull/3223
+    */
+    .bn-block-content[data-content-type='checkListItem'] > div:has(> input) {
+      user-select: none;
     }
 
     /**

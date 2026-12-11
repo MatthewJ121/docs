@@ -151,7 +151,7 @@ test.describe('Document grid item options', () => {
     await clickInDocOptionMenu(page, row, 'Delete');
 
     await expect(
-      page.getByRole('heading', { name: 'Delete a doc' }),
+      page.getByRole('heading', { name: 'Delete a doc', exact: true }),
     ).toBeVisible();
 
     await page
@@ -183,11 +183,11 @@ test.describe('Document grid item options', () => {
     await clickInDocOptionMenu(page, row, 'Leave');
 
     const modal = page.getByRole('dialog', {
-      name: 'Confirmation to leave the document',
+      name: 'Leave a doc',
     });
 
     await expect(
-      modal.getByRole('heading', { name: 'Leave a doc' }),
+      modal.getByRole('heading', { name: 'Leave a doc', exact: true }),
     ).toBeVisible();
 
     // Check the message when the user is the unique owner
@@ -209,10 +209,11 @@ test.describe('Document grid item options', () => {
     await page.getByRole('button', { name: 'Search docs' }).click();
     await page.getByPlaceholder('Type the name of a document').fill(docTitle);
     await page.getByRole('option').getByText(docTitle).click();
+    await verifyDocName(page, docTitle);
 
     // We share the doc with another user with owner role
     const otherBrowserName = getOtherBrowserName(browserName);
-    await page.getByRole('button', { name: 'Share' }).click();
+    await page.getByRole('button', { name: 'Share', exact: true }).click();
     await addNewMember(page, 0, 'Owner', otherBrowserName);
     await expect(
       page

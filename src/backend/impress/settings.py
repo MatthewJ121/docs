@@ -16,8 +16,6 @@ import tempfile
 import tomllib
 from socket import gethostbyname, gethostname
 
-from django.utils.translation import gettext_lazy as _
-
 import dj_database_url
 import posthog
 import sentry_sdk
@@ -374,6 +372,7 @@ class Base(Configuration):
         "django.middleware.common.CommonMiddleware",
         "django.middleware.csrf.CsrfViewMiddleware",
         "django.contrib.auth.middleware.AuthenticationMiddleware",
+        "core.middleware.AnonymousIdMiddleware",
         "core.middleware.SaveRawBodyMiddleware",
         "django.contrib.messages.middleware.MessageMiddleware",
         "csp.middleware.CSPMiddleware",
@@ -454,6 +453,13 @@ class Base(Configuration):
         "DEFAULT_THROTTLE_CLASSES": [
             "lasuite.drf.throttling.MonitoredScopedRateThrottle",
         ],
+        # Number of reverse proxies in front of the backend. The throttles key an
+        # anonymous request on the address found that many positions from the
+        # right of X-Forwarded-For (0: the TCP peer). Left unset, DRF keys on the
+        # whole header, which a client can vary to dodge its limit.
+        "NUM_PROXIES": values.PositiveIntegerValue(
+            default=None, environ_name="NUM_PROXIES", environ_prefix=None
+        ),
         "DEFAULT_THROTTLE_RATES": {
             "user_list_sustained": values.Value(
                 default="180/hour",
@@ -495,13 +501,16 @@ class Base(Configuration):
                 environ_name="API_MENTION_THROTTLE_RATE",
                 environ_prefix=None,
             ),
-            "config": values.Value(
-                default="30/minute",
-                environ_name="API_CONFIG_THROTTLE_RATE",
-                environ_prefix=None,
-            ),
         },
     }
+    # An IP address may send this many times the rate of a scope in anonymous
+    # requests, whatever their anonymous id cookie
+    # (core.api.throttling.AnonymousAddressThrottle).
+    API_ANONYMOUS_ADDRESS_THROTTLE_FACTOR = values.PositiveIntegerValue(
+        default=10,
+        environ_name="API_ANONYMOUS_ADDRESS_THROTTLE_FACTOR",
+        environ_prefix=None,
+    )
     MONITORED_THROTTLE_FAILURE_CALLBACK = (
         "core.api.throttling.sentry_monitoring_throttle_failure"
     )
@@ -691,6 +700,12 @@ class Base(Configuration):
         environ_prefix=None,
     )
 
+    # Seconds a browser or a shared cache may keep the answer of the config
+    # endpoint, which is the same for every visitor.
+    API_CONFIG_CACHE_MAX_AGE = values.PositiveIntegerValue(
+        default=300, environ_name="API_CONFIG_CACHE_MAX_AGE", environ_prefix=None
+    )
+
     THEME_CUSTOMIZATION_CACHE_TIMEOUT = values.IntegerValue(
         60 * 60 * 24,
         environ_name="THEME_CUSTOMIZATION_CACHE_TIMEOUT",
@@ -702,18 +717,57 @@ class Base(Configuration):
     POSTHOG_HOST = values.Value(
         "https://eu.i.posthog.com", environ_name="POSTHOG_HOST", environ_prefix=None
     )
+    # Pageviews are billed events: an instance can stop sending them
+    POSTHOG_CAPTURE_PAGEVIEW = values.BooleanValue(
+        default=True,
+        environ_name="POSTHOG_CAPTURE_PAGEVIEW",
+        environ_prefix=None,
+    )
 
     # Celery
     CELERY_BROKER_URL = values.Value("redis://redis:6379/0")
     CELERY_BROKER_TRANSPORT_OPTIONS = values.DictValue({})
+    # Files read by the probes of the worker container (impress/celery_probes.py)
+    WORKER_HEARTBEAT_FILE = values.Value(
+        "/tmp/celery_worker_heartbeat",  # noqa: S108
+        environ_name="WORKER_HEARTBEAT_FILE",
+        environ_prefix=None,
+    )
+    WORKER_HEARTBEAT_INTERVAL = values.PositiveIntegerValue(
+        5, environ_name="WORKER_HEARTBEAT_INTERVAL", environ_prefix=None
+    )
+    WORKER_READY_FILE = values.Value(
+        "/tmp/celery_worker_ready",  # noqa: S108
+        environ_name="WORKER_READY_FILE",
+        environ_prefix=None,
+    )
 
     # Session
-    SESSION_ENGINE = "django.contrib.sessions.backends.cache"
+    # Use "django.contrib.sessions.backends.cached_db" to support OIDC back-channel logout,
+    # it requires database backed sessions to find the session to end.
+    SESSION_ENGINE = values.Value(
+        "django.contrib.sessions.backends.cache",
+        environ_name="SESSION_ENGINE",
+        environ_prefix=None,
+    )
+
     SESSION_CACHE_ALIAS = "default"
     SESSION_COOKIE_AGE = values.PositiveIntegerValue(
         default=60 * 60 * 12, environ_name="SESSION_COOKIE_AGE", environ_prefix=None
     )
     SESSION_COOKIE_NAME = "docs_sessionid"
+
+    # Signed cookie identifying an anonymous visitor for the throttles
+    # (core.middleware.AnonymousIdMiddleware). Not in the session: anonymous
+    # visitors have none.
+    ANONYMOUS_ID_COOKIE_NAME = "docs_anonymous_id"
+    # Seconds after which the backend refuses an anonymous id and issues a new
+    # one, whatever the browser kept.
+    ANONYMOUS_ID_COOKIE_MAX_AGE = values.PositiveIntegerValue(
+        default=60 * 60 * 24,
+        environ_name="ANONYMOUS_ID_COOKIE_MAX_AGE",
+        environ_prefix=None,
+    )
 
     # OIDC - Authorization Code Flow
     OIDC_AUTHENTICATE_CLASS = values.Value(
@@ -758,6 +812,9 @@ class Base(Configuration):
         environ_name="OIDC_OP_USER_ENDPOINT_FORMAT",
         eviron_prefix=None,
         choices=[e.name for e in OIDCUserEndpointFormat],
+    )
+    OIDC_OP_USERS_IMPORT_ENDPOINT = values.Value(
+        None, environ_name="OIDC_OP_USERS_IMPORT_ENDPOINT", environ_prefix=None
     )
     OIDC_OP_LOGOUT_ENDPOINT = values.Value(
         None, environ_name="OIDC_OP_LOGOUT_ENDPOINT", environ_prefix=None
@@ -829,8 +886,14 @@ class Base(Configuration):
         environ_prefix=None,
     )
 
-    USER_OIDC_ESSENTIAL_CLAIMS = values.ListValue(
-        default=[], environ_name="USER_OIDC_ESSENTIAL_CLAIMS", environ_prefix=None
+    OIDC_USERINFO_ESSENTIAL_CLAIMS = values.ListValue(
+        default=values.ListValue(  # retrocompatibility
+            default=[],
+            environ_name="USER_OIDC_ESSENTIAL_CLAIMS",
+            environ_prefix=None,
+        ),
+        environ_name="OIDC_USERINFO_ESSENTIAL_CLAIMS",
+        environ_prefix=None,
     )
 
     OIDC_USERINFO_FULLNAME_FIELDS = values.ListValue(
@@ -851,6 +914,7 @@ class Base(Configuration):
         environ_name="OIDC_USERINFO_SHORTNAME_FIELD",
         environ_prefix=None,
     )
+    OIDC_USER_ISSUER_FIELD = "issuer"
 
     # OIDC Resource Server
 
@@ -990,9 +1054,11 @@ class Base(Configuration):
         environ_name="OPENAI_SDK_BASE_URL",
         environ_prefix=None,
     )
+    # No default name: the frontend translates it, so that the config does not
+    # depend on the language and can be shared by a cache.
     AI_BOT = values.DictValue(
         default={
-            "name": _("Docs AI"),
+            "name": None,
             "color": "#8bc6ff",
         },
         environ_name="AI_BOT",
@@ -1521,6 +1587,12 @@ class Base(Configuration):
         if cls.OPENAI_SDK_API_KEY and cls.MISTRAL_SDK_API_KEY:
             raise ValueError(
                 "Both OPENAI_SDK and MISTRAL_SDK parameters can not be set simultaneously."
+            )
+
+        # 0 is not "disabled": it would refuse every anonymous document request
+        if cls.API_ANONYMOUS_ADDRESS_THROTTLE_FACTOR < 1:
+            raise ValueError(
+                "API_ANONYMOUS_ADDRESS_THROTTLE_FACTOR must be at least 1."
             )
 
         # a batch of nothing would walk no subtree and never end

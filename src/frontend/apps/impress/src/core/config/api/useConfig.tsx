@@ -8,7 +8,7 @@ import { APIError, errorCauses, fetchAPI } from '@/api';
 import type { Theme } from '@/cunningham/';
 import type { FooterType } from '@/features/footer';
 import { HeaderType } from '@/features/left-panel/types';
-import type { PostHogConf } from '@/services/PosthogAnalytic';
+import type { PostHogConf } from '@/services/Posthog/PosthogAnalytic';
 
 type Imagetype = React.ComponentProps<typeof Image>;
 
@@ -43,7 +43,7 @@ interface ThemeCustomization {
 }
 
 export interface ConfigResponse {
-  AI_BOT: { name: string; color: string };
+  AI_BOT: { name?: string | null; color: string };
   AI_FEATURE_ENABLED?: boolean;
   AI_FEATURE_BLOCKNOTE_ENABLED?: boolean;
   AI_FEATURE_LEGACY_ENABLED?: boolean;
@@ -69,6 +69,7 @@ export interface ConfigResponse {
   LANGUAGES: [string, string][];
   LANGUAGE_CODE: string;
   MEDIA_BASE_URL?: string;
+  POSTHOG_CAPTURE_PAGEVIEW?: PostHogConf['capturePageview'];
   POSTHOG_KEY?: PostHogConf['key'];
   POSTHOG_HOST?: PostHogConf['host'];
   RELEASE_VERSION: string;

@@ -6,6 +6,13 @@ on:
   pull_request:
     branches:
       - 'main'
+    # Not a required check, so a plain filter is enough: nothing waits for it.
+    paths-ignore:
+      - '**/*.md'
+      - 'documentation/**'
+
+permissions:
+  contents: read
 
 # One run per pull request: a new push cancels the checks of the previous one.
 # Pushes get a group of their own (the commit), so every commit of main keeps
@@ -17,6 +24,7 @@ concurrency:
 jobs:
   helmfile-lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     container:
       image: ghcr.io/helmfile/helmfile:v0.171.0
     steps:

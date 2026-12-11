@@ -8,6 +8,9 @@ on:
       - "main"
     tags:
       - "v*"
+  # No `labeled` type: a run on a label skips the builds, and GitHub would read
+  # the required `build-amd64` checks from it, never reported. A newly added
+  # `trivy` label starts trivy.yml instead.
   pull_request:
     branches:
       - "main"
@@ -28,7 +31,15 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
   build-and-push-backend:
+    needs: changes
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/docker-publish.yml
     permissions:
       contents: read
@@ -39,9 +50,13 @@ jobs:
       file: Dockerfile
       target: backend-production
       should_push: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'preview') }}
+      trivy_scan: ${{ startsWith(github.head_ref || github.ref_name, 'release/') || contains(github.event.pull_request.labels.*.name, 'trivy') }}
+      skip: ${{ needs.changes.outputs.code == 'false' }}
       docker_user: 1001:127
 
   build-and-push-frontend:
+    needs: changes
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/docker-publish.yml
     permissions:
       contents: read
@@ -53,9 +68,13 @@ jobs:
       target: frontend-production
       arm64_reuse_amd64_build_arg: "FRONTEND_IMAGE"
       should_push: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'preview') }}
+      trivy_scan: ${{ startsWith(github.head_ref || github.ref_name, 'release/') || contains(github.event.pull_request.labels.*.name, 'trivy') }}
+      skip: ${{ needs.changes.outputs.code == 'false' }}
       docker_user: 1001:127
 
   build-and-push-y-provider:
+    needs: changes
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/docker-publish.yml
     permissions:
       contents: read
@@ -66,9 +85,13 @@ jobs:
       file: src/frontend/servers/y-provider/Dockerfile
       target: y-provider
       should_push: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'preview') }}
+      trivy_scan: ${{ startsWith(github.head_ref || github.ref_name, 'release/') || contains(github.event.pull_request.labels.*.name, 'trivy') }}
+      skip: ${{ needs.changes.outputs.code == 'false' }}
       docker_user: 1001:127
 
   build-and-push-yhub:
+    needs: changes
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/docker-publish.yml
     permissions:
       contents: read
@@ -79,7 +102,9 @@ jobs:
       file: src/yhub-server/Dockerfile
       target: yhub
       should_push: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'preview') }}
-      docker_user: 1000
+      trivy_scan: ${{ startsWith(github.head_ref || github.ref_name, 'release/') || contains(github.event.pull_request.labels.*.name, 'trivy') }}
+      skip: ${{ needs.changes.outputs.code == 'false' }}
+      docker_user: 1000:1000
 
   notify-argocd:
     needs:

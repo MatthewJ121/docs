@@ -221,7 +221,9 @@ test.describe('Doc Header', () => {
     // Add emoji
     await expect(removeEmoji).toBeHidden();
     await addEmoji.click();
-    await page.getByRole('button', { name: '😍' }).first().click();
+    await page
+      .getByRole('gridcell', { name: 'Smiling face with heart-eyes' })
+      .click();
     // The 1 April the emoji is a fish
     await expect(emojiPicker).toHaveText(/😍|🐟/);
 
@@ -229,7 +231,9 @@ test.describe('Doc Header', () => {
     await emojiPicker.click({
       delay: 100,
     });
-    await page.getByRole('button', { name: '😀' }).first().click();
+    await page
+      .getByRole('gridcell', { name: 'Grinning face', exact: true })
+      .click();
     await expect(emojiPicker).toHaveText('😀');
 
     // Update title
@@ -254,7 +258,7 @@ test.describe('Doc Header', () => {
     await clickInEditorMenu(page, 'Delete');
 
     await expect(
-      page.getByRole('heading', { name: 'Delete a doc' }),
+      page.getByRole('heading', { name: 'Delete a doc', exact: true }),
     ).toBeVisible();
 
     await expect(page.getByText(`This document will be`)).toBeVisible();
@@ -545,10 +549,10 @@ test.describe('Doc Header', () => {
 
     await clickInEditorMenu(page, 'Duplicate');
 
-    const toast = page.getByRole('alert');
-    await expect(
-      toast.getByText('Document duplicated to My docs'),
-    ).toBeVisible();
+    const toast = page.getByRole('status').filter({
+      hasText: 'Document duplicated to My docs',
+    });
+    await expect(toast).toBeVisible();
     await toast.getByRole('link', { name: 'Open' }).click();
 
     const duplicateTitle = docTitle + ' (copy)';
@@ -562,8 +566,10 @@ test.describe('Doc Header', () => {
 
     await clickInDocOptionMenu(page, row, 'Duplicate');
 
-    const gridToast = page.getByRole('alert');
-    await expect(gridToast.getByText('Document duplicated')).toBeVisible();
+    const gridToast = page.getByRole('status').filter({
+      has: page.getByText('Document duplicated', { exact: true }),
+    });
+    await expect(gridToast).toBeVisible();
     await gridToast.getByRole('link', { name: 'Open' }).click();
 
     const duplicateDuplicateTitle = duplicateTitle + ' (copy)';
@@ -607,8 +613,10 @@ test.describe('Doc Header', () => {
     ).toBeVisible();
 
     // The toast lets the user undo the duplication and go back to the original document
-    const toast = page.getByRole('alert');
-    await expect(toast.getByText('Document duplicated')).toBeVisible();
+    const toast = page.getByRole('status').filter({
+      has: page.getByText('Document duplicated', { exact: true }),
+    });
+    await expect(toast).toBeVisible();
     await toast.getByRole('button', { name: 'Undo' }).click();
 
     await expect(page).toHaveURL(currentUrl);
@@ -640,7 +648,7 @@ test.describe('Doc Header', () => {
     // The document has a subdocument, so a confirmation modal is shown
     await clickInEditorMenu(page, 'Duplicate');
     const modal = page.getByRole('dialog', {
-      name: 'Confirmation to duplicate the document',
+      name: 'Duplicate',
     });
     await expect(modal).toBeVisible();
     const subdocsCheckbox = modal.getByRole('checkbox', {
@@ -654,10 +662,10 @@ test.describe('Doc Header', () => {
       .click();
     await expect(modal).toBeHidden();
 
-    const toast = page.getByRole('alert');
-    await expect(
-      toast.getByText('Document duplicated to My docs'),
-    ).toBeVisible();
+    const toast = page.getByRole('status').filter({
+      hasText: 'Document duplicated to My docs',
+    });
+    await expect(toast).toBeVisible();
     await toast.getByRole('link', { name: 'Open' }).click();
 
     const duplicateTitle = docTitle + ' (copy)';
@@ -666,14 +674,23 @@ test.describe('Doc Header', () => {
       page.getByTestId('doc-tree').getByText(childTitle),
     ).toBeVisible();
 
-    // Duplicate again, this time excluding the subdocuments
-    await clickInEditorMenu(page, 'Duplicate');
+    // Duplicate again from the tree root, this time excluding the subdocuments
+    const rootItem = page.getByTestId('doc-tree-root-item');
+    await rootItem.hover();
+    await clickInDocOptionMenu(page, rootItem, 'Duplicate');
     await expect(modal).toBeVisible();
     await modal.getByText('Duplicate subdocs').click();
     await expect(subdocsCheckbox).not.toBeChecked();
+    const duplicateRequest = page.waitForRequest(
+      (request) =>
+        request.url().includes('/duplicate/') && request.method() === 'POST',
+    );
     await modal
       .getByRole('button', { name: 'Confirm the duplicate action' })
       .click();
+    expect((await duplicateRequest).postDataJSON()).toMatchObject({
+      with_descendants: false,
+    });
     await expect(modal).toBeHidden();
 
     await expect(

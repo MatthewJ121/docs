@@ -1,0 +1,101 @@
+# Only `/` and `/home` are indexable. A header, as a meta tag needs JavaScript.
+# `$request_uri`, as `try_files` rewrites `$uri`. An empty value skips the header.
+map $request_uri $robots_tag {
+  default "noindex";
+  ~^/(home/?)?(\?.*)?$ "";
+}
+
+# Content-Security-Policy of the pages: `render-pages-conf.sh` substitutes the
+# `FRONTEND_CSP_*` variables at startup, an unset one is empty.
+# The policy depends on the hosts of each instance, so it only comes from
+# `FRONTEND_CSP_POLICY` (base policy in documentation/env.md): empty, no header.
+# `FRONTEND_CSP_MODE`: `report-only` (the default, any unknown value too),
+# `enforce` or `off` (`false` too: an unquoted `off` is a boolean in YAML).
+# `add_header` skips a header whose value is empty.
+# nginx reads a `$` of the policy as a variable: the script writes it
+# `${csp_dollar}`, a literal `$` as `geo` values are not interpreted.
+geo $csp_dollar {
+  default "$";
+}
+
+map "${FRONTEND_CSP_MODE}" $csp_enforce {
+  default "";
+  enforce "${FRONTEND_CSP_POLICY}";
+}
+
+map "${FRONTEND_CSP_MODE}" $csp_report_only {
+  default "${FRONTEND_CSP_POLICY}";
+  enforce "";
+  off "";
+  false "";
+}
+
+server {
+  listen 8080;
+  listen 3000;
+  server_name localhost;
+
+  root /app;
+
+  # The CSP headers come from the environment, not from the files: a `304`
+  # keeps the cached headers, and an empty one is not sent, so after a change of
+  # `FRONTEND_CSP_MODE` the browser would keep applying the previous policy.
+  etag off;
+  if_modified_since off;
+
+  # Files under /_next/static/ have a content hash in their name: they never
+  # change, so browsers can keep them for good.
+  # `add_header` is not inherited when a location defines its own.
+  location /_next/static/ {
+      try_files $uri =404;
+
+      add_header Cache-Control "public, max-age=31536000, immutable";
+      add_header X-Frame-Options DENY always;
+      add_header Content-Security-Policy $csp_enforce always;
+      add_header Content-Security-Policy-Report-Only $csp_report_only always;
+      add_header X-Robots-Tag $robots_tag always;
+  }
+
+  # Everything else (HTML pages, service-worker.js, public files) has a stable
+  # name: the browser must revalidate it, so that it always gets the chunk list
+  # of the current release and the latest service worker.
+  location / {
+      try_files $uri index.html $uri/index.html =404;
+
+      add_header Cache-Control "no-cache";
+      add_header X-Frame-Options DENY always;
+      add_header Content-Security-Policy $csp_enforce always;
+      add_header Content-Security-Policy-Report-Only $csp_report_only always;
+      add_header X-Robots-Tag $robots_tag always;
+  }
+
+  location ~ "^/docs/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/?$" {
+      try_files $uri /docs/[id]/index.html;
+
+      add_header Cache-Control "no-cache";
+      add_header X-Frame-Options DENY always;
+      add_header Content-Security-Policy $csp_enforce always;
+      add_header Content-Security-Policy-Report-Only $csp_report_only always;
+      add_header X-Robots-Tag $robots_tag always;
+  }
+
+  location ~ "^/user-reconciliations/(active|inactive)/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/?$" {
+      try_files $uri /user-reconciliations/$1/[id]/index.html;
+
+      add_header Cache-Control "no-cache";
+      add_header X-Frame-Options DENY always;
+      add_header Content-Security-Policy $csp_enforce always;
+      add_header Content-Security-Policy-Report-Only $csp_report_only always;
+      add_header X-Robots-Tag $robots_tag always;
+  }
+
+  error_page 404 /404.html;
+  location = /404.html {
+      internal;
+
+      add_header X-Frame-Options DENY always;
+      add_header Content-Security-Policy $csp_enforce always;
+      add_header Content-Security-Policy-Report-Only $csp_report_only always;
+      add_header X-Robots-Tag $robots_tag always;
+  }
+}

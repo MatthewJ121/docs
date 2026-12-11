@@ -12,7 +12,6 @@ from functools import partial
 from urllib.parse import unquote, urlencode, urlparse
 
 from django.conf import settings
-from django.contrib.postgres.aggregates import ArrayAgg
 from django.contrib.postgres.search import TrigramSimilarity
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
@@ -25,6 +24,7 @@ from django.db.models.functions import Greatest, Left, Length
 from django.http import Http404, StreamingHttpResponse
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.cache import patch_cache_control
 from django.utils.functional import cached_property
 from django.utils.http import content_disposition_header
 from django.utils.text import slugify
@@ -94,6 +94,8 @@ from .filters import (
     UserSearchFilter,
 )
 from .throttling import (
+    AIDocumentRateThrottle,
+    AIUserRateThrottle,
     DocumentAccessThrottle,
     DocumentThrottle,
     UserListThrottleBurst,
@@ -914,10 +916,13 @@ class DocumentViewSet(
         queryset = self.queryset.filter(path_list)
         queryset = queryset.filter(id__in=favorite_documents_ids)
         queryset = queryset.filter(ancestors_deleted_at__isnull=True)
-        queryset = queryset.order_by("-updated_at")
         queryset = queryset.annotate_user_roles(user).annotate_user_has_link_trace(user)
         queryset = queryset.annotate(
             is_favorite=db.Value(True, output_field=db.BooleanField())
+        )
+        # Apply ordering only now that everything is filtered and annotated
+        queryset = filters.OrderingFilter().filter_queryset(
+            self.request, queryset, self
         )
         return self.get_response_for_queryset(queryset)
 
@@ -1042,7 +1047,8 @@ class DocumentViewSet(
         Move a document to another location within the document tree.
 
         The user must be an administrator or owner of both the document being moved
-        and the target parent document.
+        and the target parent document, and an owner of the document being moved when
+        it leaves its tree (to another tree or as a new root).
         """
         user = request.user
         document = self.get_object()  # including permission checks
@@ -1091,14 +1097,6 @@ class DocumentViewSet(
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        try:
-            document.move(target_document, pos=position)
-        except InvalidMoveToDescendant:
-            return drf.response.Response(
-                {"target_document_id": "Cannot move a document to its own descendant."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
         # A move changes the document's permission scope in any of these cases:
         #   - it is currently a root (it carries its own scope),
         #   - it is moving into a different tree (different current root than target's),
@@ -1114,11 +1112,30 @@ class DocumentViewSet(
             ]
             and target_document.is_root()
         )
-        scope_changes = (
-            document.is_root()
-            or becomes_sibling_root
-            or document.get_root() != target_document.get_root()
+        leaves_tree = (
+            not becomes_sibling_root
+            and document.get_root() != target_document.get_root()
         )
+        scope_changes = document.is_root() or becomes_sibling_root or leaves_tree
+
+        # Wiping the accesses takes the document away from everyone who has access to
+        # it through its current tree: into another tree, an administrator would be
+        # left as its only owner, and a promotion to root drops everyone but the
+        # owners of the root, owners of intermediate documents included.
+        # Same rule as the `move_to_another_tree` ability, without its queries.
+        if scope_changes and document.get_role(user) != models.RoleChoices.OWNER:
+            raise drf.exceptions.PermissionDenied(
+                "Only an owner can move a document out of its tree."
+            )
+
+        try:
+            document.move(target_document, pos=position)
+        except InvalidMoveToDescendant:
+            return drf.response.Response(
+                {"target_document_id": "Cannot move a document to its own descendant."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         if scope_changes:
             document.accesses.all().delete()
             document.invitations.all().delete()
@@ -1491,6 +1508,24 @@ class DocumentViewSet(
         truncated_title = f"{title[:kept_length].rstrip()}{ellipsis}"
         return _("{title} (copy)").format(title=truncated_title)[:max_length]
 
+    @staticmethod
+    def _get_duplicate_accesses(source, duplicate, user):
+        """
+        Return the direct accesses of `source`, users' and teams', copied onto
+        `duplicate`, except those of `user`. The accesses inherited from the
+        ancestors of `source` are not copied.
+        """
+        accesses = models.DocumentAccess.objects.filter(document=source)
+        return [
+            models.DocumentAccess(
+                document=duplicate,
+                user_id=access.user_id,
+                team=access.team,
+                role=access.role,
+            )
+            for access in accesses.exclude(user=user)
+        ]
+
     def _duplicate_document_structure(
         self,
         document_to_duplicate,
@@ -1559,26 +1594,20 @@ class DocumentViewSet(
 
             # Handle access duplication for this child
             if with_accesses and is_owner_or_admin:
-                original_accesses = models.DocumentAccess.objects.filter(
-                    document=document_to_duplicate
-                ).exclude(user=user)
-
-                accesses_to_create = [
-                    models.DocumentAccess(
-                        document=duplicated_document,
-                        user_id=access.user_id,
-                        team=access.team,
-                        role=access.role,
+                models.DocumentAccess.objects.bulk_create(
+                    self._get_duplicate_accesses(
+                        document_to_duplicate, duplicated_document, user
                     )
-                    for access in original_accesses
-                ]
+                )
 
-                if accesses_to_create:
-                    models.DocumentAccess.objects.bulk_create(accesses_to_create)
-
-        elif not document_to_duplicate.is_root() and choices.RoleChoices.get_priority(
-            user_role
-        ) < choices.RoleChoices.get_priority(models.RoleChoices.EDITOR):
+        elif (
+            not document_to_duplicate.is_root()
+            # A sibling copy lands in the parent of its source: a role on the
+            # source says nothing about the right to create in that parent.
+            and not document_to_duplicate.get_parent()
+            .get_abilities(user)
+            .get("children_create")
+        ):
             duplicated_document = create_tree_node_with_retry(
                 lambda: models.Document.add_root(
                     creator=user,
@@ -1588,11 +1617,22 @@ class DocumentViewSet(
                     **link_kwargs,
                 )
             )
-            models.DocumentAccess.objects.create(
-                document=duplicated_document,
-                user=user,
-                role=models.RoleChoices.OWNER,
-            )
+            accesses_to_create = [
+                models.DocumentAccess(
+                    document=duplicated_document,
+                    user=user,
+                    role=models.RoleChoices.OWNER,
+                )
+            ]
+            # The copy leaves the tree of its source: the direct accesses of
+            # the source are the only ones it can keep.
+            if with_accesses and is_owner_or_admin:
+                accesses_to_create.extend(
+                    self._get_duplicate_accesses(
+                        document_to_duplicate, duplicated_document, user
+                    )
+                )
+            models.DocumentAccess.objects.bulk_create(accesses_to_create)
         else:
             # Treebeard computes the path of the new sibling from the current
             # last one: two requests creating a node at the same level at the
@@ -1621,18 +1661,10 @@ class DocumentViewSet(
                 # If accesses should be duplicated,
                 # add other users' accesses as per original document
                 if with_accesses and is_owner_or_admin:
-                    original_accesses = models.DocumentAccess.objects.filter(
-                        document=document_to_duplicate
-                    ).exclude(user=user)
-
                     accesses_to_create.extend(
-                        models.DocumentAccess(
-                            document=duplicated_document,
-                            user_id=access.user_id,
-                            team=access.team,
-                            role=access.role,
+                        self._get_duplicate_accesses(
+                            document_to_duplicate, duplicated_document, user
                         )
-                        for access in original_accesses
                     )
 
                 # Bulk create all the duplicated accesses
@@ -2196,6 +2228,32 @@ class DocumentViewSet(
             logger.debug("Failed to extract parameters from subrequest URL: %s", exc)
             raise drf.exceptions.PermissionDenied() from exc
 
+    def _auth_can_read_active(self, user, candidate_paths):
+        """
+        Whether one of these paths, all belonging to documents that are not
+        soft-deleted, is readable per se by the user.
+        """
+        return bool(candidate_paths) and (
+            self.queryset.readable_per_se(user)
+            .filter(path__in=candidate_paths)
+            .exists()
+        )
+
+    def _auth_owns_deleted(self, user, candidate_paths):
+        """
+        Whether the user owns one of these paths, which belong to soft-deleted
+        documents still in the trashbin.
+        """
+        return (
+            bool(candidate_paths)
+            and user.is_authenticated
+            and models.DocumentAccess.objects.filter(
+                db.Q(user=user) | db.Q(team__in=user.teams),
+                role=models.RoleChoices.OWNER,
+                document__path__in=candidate_paths,
+            ).exists()
+        )
+
     @drf.decorators.action(
         detail=False,
         methods=["get"],
@@ -2235,26 +2293,26 @@ class DocumentViewSet(
         # "descendant-or-self of a readable node" and "ancestor-or-self is
         # readable" are converses over the same fixed-width prefix relation, so
         # this yields the exact same decision as scanning every readable path.
-        # NOTE: like the previous implementation, `self.queryset` here does not
-        # filter out soft-deleted (ancestors_deleted_at) documents, so a
-        # soft-deleted ancestor still grants access. Behaviour preserved on
-        # purpose; revisit separately if that is not intended.
-        attachment_paths = list(
+        #
+        # Soft-deleted documents follow the rules of the document API
+        # (DocumentPermission): only an owner may still read one, and nobody
+        # once the trashbin cutoff is past.
+        attachment_documents = (
             self.queryset.select_related(None)
             .filter(attachments__contains=[key])
-            .values_list("path", flat=True)
+            .exclude(ancestors_deleted_at__lt=models.get_trashbin_cutoff())
+            .values_list("path", "ancestors_deleted_at")
         )
+        active_paths, deleted_paths = set(), set()
+        for path, ancestors_deleted_at in attachment_documents:
+            paths = active_paths if ancestors_deleted_at is None else deleted_paths
+            paths.update(
+                path[:pos] for pos in range(len(path), 0, -models.Document.steplen)
+            )
 
-        candidate_paths = {
-            path[:pos]
-            for path in attachment_paths
-            for pos in range(len(path), 0, -models.Document.steplen)
-        }
-
-        if not candidate_paths or not (
-            self.queryset.readable_per_se(user)
-            .filter(path__in=candidate_paths)
-            .exists()
+        if not (
+            self._auth_can_read_active(user, active_paths)
+            or self._auth_owns_deleted(user, deleted_paths)
         ):
             logger.debug("User '%s' lacks permission for attachment", user)
             raise drf.exceptions.PermissionDenied()
@@ -2333,7 +2391,7 @@ class DocumentViewSet(
         methods=["post"],
         name="Proxy AI requests to the AI provider",
         url_path="ai-proxy",
-        throttle_classes=[utils.AIDocumentRateThrottle, utils.AIUserRateThrottle],
+        throttle_classes=[AIDocumentRateThrottle, AIUserRateThrottle],
     )
     def ai_proxy(self, request, *args, **kwargs):
         """
@@ -2379,7 +2437,7 @@ class DocumentViewSet(
         methods=["post"],
         name="Apply a transformation action on a piece of text with AI",
         url_path="ai-transform",
-        throttle_classes=[utils.AIDocumentRateThrottle, utils.AIUserRateThrottle],
+        throttle_classes=[AIDocumentRateThrottle, AIUserRateThrottle],
     )
     def ai_transform(self, request, *args, **kwargs):
         """
@@ -2417,7 +2475,7 @@ class DocumentViewSet(
         methods=["post"],
         name="Translate a piece of text with AI",
         url_path="ai-translate",
-        throttle_classes=[utils.AIDocumentRateThrottle, utils.AIUserRateThrottle],
+        throttle_classes=[AIDocumentRateThrottle, AIUserRateThrottle],
     )
     def ai_translate(self, request, *args, **kwargs):
         """
@@ -3028,36 +3086,23 @@ class InvitationViewset(
         queryset = queryset.filter(document=self.kwargs["resource_id"])
 
         if self.action == "list":
+            # The role counts the ancestors, as for the accesses: compute it once
+            # for the page rather than once per invitation
             user = self.request.user
-            teams = user.teams
-
-            # Determine which role the logged-in user has in the document
-            user_roles_query = (
-                models.DocumentAccess.objects.filter(
-                    db.Q(user=user) | db.Q(team__in=teams),
-                    document=self.kwargs["resource_id"],
-                )
-                .values("document")
-                .annotate(roles_array=ArrayAgg("role"))
-                .values("roles_array")
+            document = (
+                models.Document.objects.annotate_user_roles(user)
+                .only("path")
+                .filter(pk=self.kwargs["resource_id"])
+                .first()
             )
+            role = document.get_role(user) if document else None
 
-            queryset = (
-                # The logged-in user should be administrator or owner to see its accesses
-                queryset.filter(
-                    db.Q(
-                        document__accesses__user=user,
-                        document__accesses__role__in=choices.PRIVILEGED_ROLES,
-                    )
-                    | db.Q(
-                        document__accesses__team__in=teams,
-                        document__accesses__role__in=choices.PRIVILEGED_ROLES,
-                    ),
-                )
-                # Abilities are computed based on logged-in user's role and
-                # the user role on each document access
-                .annotate(user_roles=db.Subquery(user_roles_query))
-                .distinct()
+            # The logged-in user should be administrator or owner to see invitations
+            if role not in choices.PRIVILEGED_ROLES:
+                return queryset.none()
+
+            queryset = queryset.annotate(
+                user_role=db.Value(role, output_field=db.CharField())
             )
         return queryset
 
@@ -3092,21 +3137,24 @@ class DocumentAskForAccessViewSet(
     serializer_class = serializers.DocumentAskForAccessSerializer
     _document = None
 
-    def get_document_or_404(self):
-        """Get the document related to the viewset or raise a 404 error."""
+    def get_root_document_or_404(self):
+        """
+        Get the top parent document related to the viewset or raise a 404 error.
+
+        An ask for access always targets the root of the document tree, whatever
+        the document (root or sub-document) the request is made from.
+        """
         if self._document is None:
             try:
-                self._document = models.Document.objects.get(
-                    pk=self.kwargs["resource_id"],
-                    depth=1,
-                )
+                document = models.Document.objects.get(pk=self.kwargs["resource_id"])
             except models.Document.DoesNotExist as e:
                 raise drf.exceptions.NotFound("Document not found.") from e
+            self._document = document if document.is_root() else document.get_root()
         return self._document
 
     def get_queryset(self):
         """Return the queryset according to the action."""
-        document = self.get_document_or_404()
+        document = self.get_root_document_or_404()
 
         queryset = super().get_queryset()
         queryset = queryset.filter(document=document)
@@ -3121,7 +3169,7 @@ class DocumentAskForAccessViewSet(
 
     def create(self, request, *args, **kwargs):
         """Create a document ask for access resource."""
-        document = self.get_document_or_404()
+        document = self.get_root_document_or_404()
 
         if document.get_role(request.user) in models.PRIVILEGED_ROLES:
             return drf.response.Response(
@@ -3132,19 +3180,28 @@ class DocumentAskForAccessViewSet(
         serializer = serializers.DocumentAskForAccessCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        queryset = self.get_queryset()
+        # Such a request could never be approved: accepting never lowers a role
+        if models.RoleChoices.get_priority(
+            serializer.validated_data["role"]
+        ) <= models.RoleChoices.get_priority(document.get_role(request.user)):
+            return drf.response.Response(
+                {"detail": "You already have this role or a higher one."},
+                status=drf.status.HTTP_400_BAD_REQUEST,
+            )
 
-        if queryset.filter(user=request.user).exists():
+        # get_or_create, not a check then a create: on a concurrent duplicate the
+        # unique (user, document) constraint raises IntegrityError, which it
+        # catches to return the existing row instead of a 500
+        ask_for_access, created = models.DocumentAskForAccess.objects.get_or_create(
+            document=document,
+            user=request.user,
+            defaults={"role": serializer.validated_data["role"]},
+        )
+        if not created:
             return drf.response.Response(
                 {"detail": "You already ask to access to this document."},
                 status=drf.status.HTTP_400_BAD_REQUEST,
             )
-
-        ask_for_access = models.DocumentAskForAccess.objects.create(
-            document=document,
-            user=request.user,
-            role=serializer.validated_data["role"],
-        )
 
         send_ask_for_access_mail.delay(ask_for_access.id)
 
@@ -3161,9 +3218,14 @@ class DocumentAskForAccessViewSet(
         target_role = serializer.validated_data.get(
             "role", document_ask_for_access.role
         )
-        abilities = document_ask_for_access.get_abilities(request.user)
 
-        if target_role not in abilities["set_role_to"]:
+        # The role of the requester, the lower bound of `set_role_to`, is checked by
+        # `accept`, under a lock on their access
+        if models.RoleChoices.get_priority(
+            target_role
+        ) > models.RoleChoices.get_priority(
+            self.get_root_document_or_404().get_role(request.user)
+        ):
             return drf.response.Response(
                 {"detail": "You cannot accept a role higher than your own."},
                 status=drf.status.HTTP_400_BAD_REQUEST,
@@ -3176,8 +3238,14 @@ class DocumentAskForAccessViewSet(
 class ConfigView(drf.views.APIView):
     """API ViewSet for sharing some public settings."""
 
+    # Every visitor gets the same payload. It is not authenticated, so that the
+    # session is not read and the response can be kept by a shared cache.
+    authentication_classes = []
     permission_classes = [AllowAny]
-    throttle_scope = "config"
+    # Throttling it protects nothing, and anonymous visitors behind a shared IP
+    # address would hit the limit together: browsers and caches absorb the
+    # calls instead.
+    throttle_classes = []
 
     def get(self, request):
         """
@@ -3209,6 +3277,7 @@ class ConfigView(drf.views.APIView):
             "FRONTEND_SILENT_LOGIN_ENABLED",
             "FRONTEND_THEME",
             "MEDIA_BASE_URL",
+            "POSTHOG_CAPTURE_PAGEVIEW",
             "POSTHOG_KEY",
             "POSTHOG_HOST",
             "LANGUAGES",
@@ -3225,7 +3294,11 @@ class ConfigView(drf.views.APIView):
         dict_settings["theme_customization"] = self._load_theme_customization()
         dict_settings["RELEASE_VERSION"] = settings.RELEASE
 
-        return drf.response.Response(dict_settings)
+        response = drf.response.Response(dict_settings)
+        patch_cache_control(
+            response, public=True, max_age=settings.API_CONFIG_CACHE_MAX_AGE
+        )
+        return response
 
     def _load_theme_customization(self):
         if not settings.THEME_CUSTOMIZATION_FILE_PATH:

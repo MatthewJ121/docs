@@ -7,6 +7,8 @@ import { useFindReplaceShortcut } from '@/docs/doc-find-replace/hooks/useFindRep
 
 import { DocsBlockNoteEditor } from '../types';
 
+import { useSaveShortcut } from './useSaveShortcut';
+
 const getFormattingShortcutLabel = (
   event: KeyboardEvent,
   t: TFunction<'translation', undefined>,
@@ -84,6 +86,7 @@ export const useShortcuts = (
 ) => {
   const { t } = useTranslation();
   useFindReplaceShortcut(editor);
+  useSaveShortcut();
 
   const handleFormattingShortcut = useCallback(
     (event: KeyboardEvent) => {
@@ -108,41 +111,4 @@ export const useShortcuts = (
       el?.removeEventListener('keydown', handleFormattingShortcut, true);
     };
   }, [el, handleFormattingShortcut]);
-
-  useEffect(() => {
-    // Check if editor and its view are mounted
-    if (!editor || !el) {
-      return;
-    }
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === '@' && editor?.isFocused()) {
-        const selection = window.getSelection();
-        const previousChar =
-          selection?.anchorNode?.textContent?.charAt(
-            selection.anchorOffset - 1,
-          ) || '';
-
-        if (![' ', ''].includes(previousChar)) {
-          return;
-        }
-
-        event.preventDefault();
-        editor.insertInlineContent([
-          {
-            type: 'mentionSearchInline',
-            props: {
-              trigger: '@',
-            },
-          },
-        ]);
-      }
-    };
-
-    el.addEventListener('keydown', handleKeyDown);
-
-    return () => {
-      el.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [editor, el]);
 };

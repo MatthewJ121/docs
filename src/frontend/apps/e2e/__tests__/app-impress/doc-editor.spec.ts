@@ -396,27 +396,66 @@ test.describe('Doc Editor', () => {
 
     const fileChooserPromise = page.waitForEvent('filechooser');
 
-    const { editor } = await openSuggestionMenu({ page });
+    // Upload in a column whose sibling is empty: the swaps of the upload
+    // block must not let BlockNote dissolve the column layout
+    const { editor, suggestionMenu } = await openSuggestionMenu({ page });
+    await suggestionMenu.getByText('Two Columns', { exact: true }).click();
+    const columns = editor.locator('[data-node-type="column"]');
+    await expect(columns).toHaveCount(2);
+
+    await page.keyboard.type('/');
     await page.getByText('Embedded file').click();
     await page.getByText('Upload file').click();
 
     const fileChooser = await fileChooserPromise;
     await fileChooser.setFiles(path.join(__dirname, 'assets/test.html'));
 
-    await expect(editor.getByText('Analyzing the file')).toBeVisible();
+    await expect(columns.first().getByText('Analyzing the file')).toBeVisible();
 
     // To be sure the retry happens even after a page reload
     await goToGridDoc(page, {
       title: randomDoc,
     });
 
-    await expect(editor.getByText('Analyzing the file')).toBeVisible();
+    await expect(columns.first().getByText('Analyzing the file')).toBeVisible();
 
     // The retry takes a few seconds
-    await expect(editor.getByText('test.html')).toBeVisible({
+    await expect(columns.first().getByText('test.html')).toBeVisible({
       timeout: 7000,
     });
     await expect(editor.getByText('Analyzing the file')).toBeHidden();
+    await expect(columns).toHaveCount(2);
+  });
+
+  test('it resizes columns by dragging their border', async ({
+    page,
+    browserName,
+  }) => {
+    await createDoc(page, 'doc-columns-resize', browserName, 1);
+
+    const { editor, suggestionMenu } = await openSuggestionMenu({ page });
+    await suggestionMenu.getByText('Two Columns', { exact: true }).click();
+    const columns = editor.locator('[data-node-type="column"]');
+    await expect(columns).toHaveCount(2);
+
+    const widthGap = async () => {
+      const left = await columns.first().boundingBox();
+      const right = await columns.last().boundingBox();
+      return (left?.width ?? 0) - (right?.width ?? 0);
+    };
+    const initialGap = await widthGap();
+
+    // Grab the border between the two columns and drag it to the right
+    const leftColumn = await columns.first().boundingBox();
+    expect(leftColumn).not.toBeNull();
+    const borderX = leftColumn!.x + leftColumn!.width - 2;
+    const borderY = leftColumn!.y + leftColumn!.height / 2;
+    await page.mouse.move(borderX, borderY);
+    await page.mouse.down();
+    await page.mouse.move(borderX + 150, borderY, { steps: 10 });
+    await page.mouse.up();
+
+    await expect.poll(widthGap).toBeGreaterThan(initialGap + 100);
   });
 
   test('it checks if callout custom block', async ({ page, browserName }) => {
@@ -440,20 +479,20 @@ test.describe('Doc Editor', () => {
     const emojiButton = calloutBlock.getByRole('button');
     await expect(emojiButton).toHaveText('💡');
     await emojiButton.click();
-    // Group smiley
-    await expect(page.getByRole('button', { name: '🤠' })).toBeVisible();
-    // Group animals
-    await page.getByText('Animals & Nature').scrollIntoViewIfNeeded();
-    await expect(page.getByRole('button', { name: '🦆' })).toBeVisible();
-    // Group travel
-    await page.getByText('Travel & Places').scrollIntoViewIfNeeded();
-    await expect(page.getByRole('button', { name: '🚝' })).toBeVisible();
-    // Group objects
-    await page.getByText('Objects').scrollIntoViewIfNeeded();
-    await expect(page.getByRole('button', { name: '🪇' })).toBeVisible();
-    // Group symbol
-    await page.getByText('Symbols').scrollIntoViewIfNeeded();
-    await expect(page.getByRole('button', { name: '🛃' })).toBeVisible();
+    // The list is virtualized: reach one emoji of several groups by searching
+    const search = page.getByRole('searchbox', { name: 'Search' });
+    for (const label of [
+      'Cowboy hat face', // Smileys
+      'Duck', // Animals
+      'Monorail', // Travel
+      'Key', // Objects
+      'Passport control', // Symbols
+    ]) {
+      await search.fill(label);
+      await expect(
+        page.getByRole('gridcell', { name: label, exact: true }),
+      ).toBeVisible();
+    }
 
     await page.keyboard.press('Escape');
 
@@ -487,7 +526,9 @@ test.describe('Doc Editor', () => {
     await page.waitForTimeout(500);
 
     await treeRow.locator('.--docs--doc-icon').click();
-    await page.getByRole('button', { name: '😀' }).first().click();
+    await page
+      .getByRole('gridcell', { name: 'Grinning face', exact: true })
+      .click();
 
     await navigateToPageFromTree({ page, title: docChild1 });
 
@@ -866,6 +907,39 @@ test.describe('Doc Editor', () => {
     await expect(otherPage.getByText('My Block')).toBeInViewport();
 
     await cleanup();
+
+    // Pasted in the same doc, the link shows the text of its block and
+    // scrolls to it
+    await page.goto(url);
+    await expect(editor.getByText('First Block')).toBeInViewport();
+
+    await page.evaluate(async (blockUrl) => {
+      await navigator.clipboard.writeText(blockUrl);
+    }, clipboardContent);
+    await editor.getByText('First Block').click();
+    await page.keyboard.press('End');
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Control+V');
+
+    const blockLink = editor.locator(
+      '.--docs--interlinking-link-inline-content',
+    );
+    await expect(blockLink).toHaveText('My Block');
+
+    // Pasted on a selected text, the link keeps that text as its label
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('Go to my block');
+    await editor.getByText('Go to my block').selectText();
+    await page.keyboard.press('Control+V');
+
+    const labelLink = blockLink.filter({ hasText: 'Go to my block' });
+    await expect(labelLink).toBeVisible();
+    await expect(blockLink).toHaveCount(2);
+
+    await labelLink.click();
+    await expect(page).toHaveURL(clipboardContent);
+    await expect(labelLink).not.toBeInViewport();
+    await expect(editor.getByText('My Block').last()).toBeInViewport();
   });
 
   test('it checks "Equation block" feature', async ({ page, browserName }) => {
@@ -929,5 +1003,123 @@ test.describe('Doc Editor', () => {
     await expect(
       editor.getByLabel('Mermaid diagram').filter({ hasText: 'HelloWorld' }),
     ).toBeVisible();
+  });
+
+  test('it lays out right-to-left blocks from the right', async ({
+    page,
+    browserName,
+  }) => {
+    await createDoc(page, 'doc-rtl', browserName, 1);
+
+    const editor = await writeInEditor({ page, text: 'שלום עולם' });
+    await page.keyboard.press('End');
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Tab');
+    await page.keyboard.type('עולם מקונן');
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.type('Hello world');
+
+    const hebrewBlock = editor
+      .locator('.bn-block-content')
+      .filter({ hasText: 'שלום עולם' });
+    const nestedBlock = editor
+      .locator('.bn-block-group .bn-block-group .bn-block-content')
+      .filter({ hasText: 'עולם מקונן' });
+    const englishBlock = editor
+      .locator('.bn-block-content')
+      .filter({ hasText: 'Hello world' });
+
+    await expect(hebrewBlock).toHaveCSS('direction', 'rtl');
+    await expect(nestedBlock).toHaveCSS('direction', 'rtl');
+    await expect(englishBlock).toHaveCSS('direction', 'ltr');
+
+    // A nested right-to-left block is indented from the right
+    const parentText = await hebrewBlock
+      .locator('.bn-inline-content')
+      .boundingBox();
+    const childText = await nestedBlock
+      .locator('.bn-inline-content')
+      .boundingBox();
+    expect(parentText).not.toBeNull();
+    expect(childText).not.toBeNull();
+    expect(
+      parentText!.x + parentText!.width - (childText!.x + childText!.width),
+    ).toBeGreaterThan(20);
+
+    // "Align right" keeps a right-to-left block on the right edge
+    const toolbar = page.locator('.bn-formatting-toolbar');
+    await hebrewBlock.getByText('שלום עולם').selectText();
+    await toolbar.locator('button[data-test="alignTextRight"]').click();
+    await expect(hebrewBlock).toHaveAttribute('data-text-alignment', 'right');
+
+    const hebrewBox = await hebrewBlock.boundingBox();
+    const textBox = await hebrewBlock
+      .locator('.bn-inline-content')
+      .boundingBox();
+    expect(hebrewBox).not.toBeNull();
+    expect(textBox).not.toBeNull();
+    expect(
+      Math.abs(hebrewBox!.x + hebrewBox!.width - (textBox!.x + textBox!.width)),
+    ).toBeLessThan(2);
+
+    // A right aligned image stays on the right with a right-to-left caption
+    const fileChooserPromise = page.waitForEvent('filechooser');
+    await openSuggestionMenu({
+      page,
+      suggestion: 'Resizable image with caption',
+    });
+    await page.getByText('Upload image').click();
+    const fileChooser = await fileChooserPromise;
+    await fileChooser.setFiles(
+      path.join(__dirname, 'assets/logo-suite-numerique.png'),
+    );
+
+    const fileBlock = editor.locator('.bn-block-content[data-file-block]');
+    const image = fileBlock.locator('img.bn-visual-media');
+    // Wait for the final image, which replaces the media-check one
+    await expect(image).toHaveAttribute(
+      'src',
+      /media\/.*\/attachments\/.*\.png/,
+      { timeout: 10000 },
+    );
+
+    await image.click();
+    await toolbar.locator('button[data-test="editcaption"]').click();
+    await page.getByPlaceholder('Edit caption').fill('כיתוב בעברית');
+    await page.keyboard.press('Enter');
+    await expect(fileBlock.locator('.bn-file-caption')).toHaveText(
+      'כיתוב בעברית',
+    );
+
+    // Shrink the image so that its alignment shows
+    await image.hover();
+    const handle = await fileBlock
+      .locator('.bn-resize-handle')
+      .last()
+      .boundingBox();
+    expect(handle).not.toBeNull();
+    await page.mouse.move(
+      handle!.x + handle!.width / 2,
+      handle!.y + handle!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(handle!.x - 300, handle!.y + handle!.height / 2, {
+      steps: 10,
+    });
+    await page.mouse.up();
+
+    await image.click();
+    await toolbar.locator('button[data-test="alignTextRight"]').click();
+    await expect(fileBlock).toHaveAttribute('data-text-alignment', 'right');
+
+    const blockBox = await fileBlock.boundingBox();
+    const imageBox = await image.boundingBox();
+    expect(blockBox).not.toBeNull();
+    expect(imageBox).not.toBeNull();
+    expect(imageBox!.width).toBeLessThan(blockBox!.width - 100);
+    expect(
+      Math.abs(blockBox!.x + blockBox!.width - (imageBox!.x + imageBox!.width)),
+    ).toBeLessThan(6);
   });
 });

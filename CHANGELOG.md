@@ -8,34 +8,157 @@ and this project adheres to
 
 ### Added
 
+- ✨(frontend) let an instance turn the posthog pageviews off
+- ✨(backend) allow OIDC back-channel logout configuration #2953
+- 🔒️(frontend) add a configurable Content-Security-Policy to the pages #3100
+- ✨(frontend) mark the current user in mention suggestions #3032
+- ✨(backend) allow ordering favorites endpoint #3076
+- ✨(frontend) allow sorting the starred documents list #3076
+- ✨(backend) merge the duplicates when migrating the users to accounts #3105
+- ✨(frontend) remove the local copy of a doc when access to it is lost #3118
+- ✨(backend) add posthog_alias_emails to merge the PostHog persons by 
+  email #3114
+
+### Changed
+
+- 💄(frontend) use the theme font in the editor #3020
+- ⚡️(ci) skip the checks that a change does not concern
+- ♻️(frontend) replace toast but the new ui-kit one
+- ✨(frontend) explain that Ctrl/Cmd+S saves automatically #3110
+
+### Fixed
+
+- 🐛(frontend) identify posthog users before reading feature flags
+- 🐛(frontend) show the role given by an inherited link in the doc header #3054
+- 🐛(backend) enforce essential claims under setting django-lasuite reads
+- 🐛(frontend) keep the skeleton until a big doc is rendered #2858
+- 🐛(frontend) stop  back from creating a doc when going to /docs/new #3051
+- 🐛(frontend) hide the block menu separator on blocks without colors #3021
+- 🐛(backend) read waffle flags by their name so the cache is flushed #2975
+- 🐛(backend) send the AI bot name untranslated in the config #3082
+- 🐛(backend) honour NUM_PROXIES in the AI user rate limit #3083
+- 🐛(helm) label the pods of the backend cronjobs #3084
+- 🐛(frontend) share a favorited sub-page like a sub-page, not a root #3001
+- 🐛(frontend) keep the doc header and history when the editor fails #3080
+- 🐛(frontend) show the keyboard selection of the sub-docs block #3086
+- 🐛(frontend) show an error when requesting access to a doc fails #2999
+- 🐛(frontend) move the caret to the checklist item above on ArrowUp #2955
+- 🐛(frontend) let columns be resized again by dragging their border #3094
+- 🔒️(backend) refuse the attachments of a deleted doc to non-owners #3123
+- 🐛(frontend) serve the header animation wasm from our own origin #3117
+- 🐛(backend) send PostHog events under the user id like the frontend #3114
+
+
+## [v6.1.1] - 2026-11-24
+
+### Added
+
+- ✨(yhub) expose whether valkey accepts writes as a metric #3035
+- ✨(yhub) size and bound the compute pool: threads, queue, heap per thread
+  #3040
+- ✨(frontend) paste a link to a doc on a text to make it an interlink #3004
+- 🔧(backend) make NUM_PROXIES configurable for the throttles #3005
+
+### Changed
+
+- 📦️(docker) keep the yarn cache out of the node images #2992
+- 🔧(yhub) SENTRY_PROFILES_SAMPLE_RATE samples processes since sentry 11 #2872
+- ⚡️(backend) probe the celery worker with heartbeat files, 
+  not inspect ping #2956
+- 💄(frontend) redesign offline error page #2808
+- 🛂(frontend) allow asking for access from a sub-document page #2994
+- 🔒️(backend) require an editor access on the tree to create a child document,
+  a link definition alone is not enough anymore #3031
+
+### Fixed
+
+- 🐛(frontend) keep a linked block in place while the media above it load #2930
+- 🐛(ci) scan on the trivy label in a workflow of its own, adding a label
+  hid the required docker checks #3064
+- 🐛(frontend) keep the column layout when uploading a file in a column #3010
+- 🐛(frontend) resume the analysis of an image nested in a column #3010
+- 🐛(frontend) stop the right panel from covering the doc header actions #3037
+- ✅(frontend) fix act warnings in the tests and fail on them #2983
+- 🔒️(backend) never lower an existing role when accepting a request #2982
+- 🐛(backend) delete the access requests a role given another way covers #2982
+- 🗃️(backend) delete the stored access requests a role already covers #2982
+- 🐛(frontend) show an error when approving an access request fails #2982
+- 🔒️(backend) refuse to change the email of an invitation #2986
+- 🐛(backend) count the ancestors in the rights on invitations #2986
+- 🔒️(backend) only let owners update or delete an owner invitation #2986
+- 🐛(frontend) follow the abilities of an invitation in the share dialog #2986
+- 🐛(frontend) keep comments on inline nodes after a reload #2898
+- 🐛(frontend) let the checkboxes of the tree root modals be unchecked #3015
+- 🔒️(backend) match emails in a single normalized form #3017
+- 🐛(backend) ask for access to the top parent doc from a sub-document #2994
+- 🔒️(backend) require the owner role to move a document out of its tree #2978
+- 🐛(backend) speed up the reconciliation admin with user autocompletes #3013
+- 🐛(frontend) show right-to-left text from the right in the editor #2919
+- 🐛(yhub) report unready when valkey only accepts reads #3035
+- 🐛(yhub) restart when valkey turns read-only after a failover #3035
+- 🐛(frontend) hide the sub-doc creation entries without children_create #3031
+- 🔒️(backend) duplicate a sub doc in its parent only with rights on it #2979
+- 🐛(frontend) add the copy of a sub doc to the tree only if it lands 
+  there #2979
+- 🐛(backend) name users without an email instead of returning a 500 #2943
+- 🐛(frontend) show an error page when the current user cannot be loaded #2943
+- 🐛(frontend) pick a mention with a click in the comments sidebar #3055
+- 🐛(backend) stop throttling the config endpoint #3005
+- 🐛(backend) throttle anonymous users per browser, not per IP address #3005
+- 🐛(ci) post the preview comment once a conflicting PR is fixed #3039
+- 🐛(frontend) align the file attachment icon and name on the same line #2967
+- 🐛(frontend) exit fullscreen before printing presenter slides #2944
+- 🐛(frontend) hide Share and Leave in the doc menu when the doc is
+  deleted #2968
+
+## [v6.1.0] - 2026-11-12
+
+### Added
+
+- ✨(frontend) mention users in the editor from the "@" dropdown #2806
 - ✨(backend) add a dedicated document abilities endpoint #2885
+- ✨(frontend) scroll smoothly to a block linked from the same doc #2932
 - ✨(frontend) add a /children block listing the sub-docs #2799
+- ✨(frontend) mention users in the comments #2326
 - 🤖(agents) add AI skills #2746
+- ✨(frontend) better interlink anchor on same document #2932
+- ✨(frontend) show "no access" in a link to a doc without access #2932
 
 ### Changed
 
 - 💄(frontend) restore native task checkboxes and dim completed tasks #2857
 - ⬆️(frontend) upgrade BlockNote to 0.56.0 #2936
+- ⬆️(frontend) upgrade BlockNote to 0.57.0 #2964
+- ♻️(frontend) replace emoji-mart with the Frimousse emoji picker #2964
 - ♻️(frontend) export PDFs with the Typst engine #2936
 - ⚡️(yhub) read the abilities from the dedicated backend endpoint #2922
 - ⚡️(frontend) reuse the cached titles of the interlinks on export #2799
 - ♻️(backend) remove the unused scope of the document throttles #2951
 - 💄(frontend) use true italic Inter in the editor #2861
+- 🔒️(yhub) build the production image on a distroless base image #2985
+- 👷(ci) scan images with trivy only on release/ branches or the trivy
+  label #2984
+- 💄(frontend) redesign 500 error standalone page #2801
+- 🚸(frontend) only offer the documents a doc can be moved into
 
 ### Fixed
 
 - 🐛(frontend) no offline banner when a third-party POST fails #2939
 - 🐛(frontend) replace an image that cannot be exported by a message #2936
+- 🐛(frontend) fix the slides pdf export of docs with interlinks #2928
 - 🐛(frontend) reload on a version mismatch only when frontend behind #2940
 - 🐛(frontend) hide source popup in read-only mode #2908
 - 🐛(frontend) duplicate the sub-docs created without reloading the page #2915
-- 🐛(frontend) show the doc tree actions of the item under the pointer
+- 🐛(frontend) show the doc tree actions of the item under the pointer #2942
+- 🐛(frontend) only index the landing page, send noindex as a header #2973
+- 🐛(frontend) keep the focus on the emoji button of a tree item #2964
+- 🐛(backend) keep the case of titles and names in email subjects #2792
+- 📝(docs) recreate the containers when upgrading a compose install #2985
+- 🐛(frontend) fix Enter and Space in modals opened from the doc tree #2879
 
 ### Removed
 
 - 🔥(backend) remove easy-thumbnails and Pillow #2909
-
-
 
 ## [v6.0.4] - 2026-10-26
 
@@ -74,8 +197,6 @@ and this project adheres to
 - ✨(docspec) handle DocSpec 4xx/5xx import errors distinctly #2552
 - 🌐(frontend) add Crowdin translator context #2785
 - ✨(frontend) open the emoji picker when adding a document emoji #2777
-- ✨(frontend) mention users in the editor from the "@" dropdown #2806
-
 
 ### Changed
 
@@ -103,7 +224,6 @@ and this project adheres to
 - 🐛(backend) send the mention email when the cache is unreachable #2803
 - 🐛(backend) give media-auth its own throttle scope
 - 💄(frontend) remove the vertical line next to nested blocks #2825
-- 🐛(frontend) fix Enter and Space in modals opened from the doc tree #2879
 
 ## [v6.0.1] - 2026-10-15
 
@@ -1772,7 +1892,9 @@ and this project adheres to
 - ✨(frontend) Coming Soon page (#67)
 - 🚀 Impress, project to manage your documents easily and collaboratively.
 
-[unreleased]: https://github.com/suitenumerique/docs/compare/v6.0.4...main
+[unreleased]: https://github.com/suitenumerique/docs/compare/v6.1.1...main
+[v6.1.1]: https://github.com/suitenumerique/docs/releases/v6.1.1
+[v6.1.0]: https://github.com/suitenumerique/docs/releases/v6.1.0
 [v6.0.4]: https://github.com/suitenumerique/docs/releases/v6.0.4
 [v6.0.3]: https://github.com/suitenumerique/docs/releases/v6.0.3
 [v6.0.2]: https://github.com/suitenumerique/docs/releases/v6.0.2

@@ -1,8 +1,9 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import React from 'react';
+import React, { PropsWithChildren, useEffect } from 'react';
 import { describe, expect, test, vi } from 'vitest';
 
+import { useTreeContextOrNull } from '@/docs/doc-tree/utils';
 import { AppWrapper } from '@/tests/utils';
 
 import { Doc, LinkReach, Role } from '../../types';
@@ -84,6 +85,7 @@ const createDoc = (overrides: Partial<Doc> = {}): Doc => ({
     media_auth: false,
     mention: false,
     move: false,
+    move_to_another_tree: false,
     partial_update: true,
     restore: false,
     retrieve: false,
@@ -194,4 +196,90 @@ describe('<DocToolBox /> - duplicate with children', () => {
       screen.queryByTestId('confirmation-duplicate-modal'),
     ).not.toBeInTheDocument();
   });
+});
+
+describe('<DocToolBox /> - move into a doc', () => {
+  const findMoveOption = async () => {
+    await userEvent.click(
+      screen.getByRole('button', { name: /Open the document options/i }),
+    );
+    await screen.findByRole('menuitem', { name: 'Duplicate' });
+
+    return screen.queryByRole('menuitem', { name: 'Move into a doc' });
+  };
+
+  test.each([
+    ['shows it for a root doc that may go to another tree', 1, true, true],
+    [
+      'hides it for a root doc that may not go to another tree',
+      1,
+      false,
+      false,
+    ],
+    ['shows it for a sub doc that may only move in its tree', 2, false, true],
+  ])('%s', async (_, depth, moveToAnotherTree, isShown) => {
+    isFeatureFlagActivatedMock.mockReturnValue(false);
+    useConfigMock.mockReturnValue({ data: {} });
+    const doc = createDoc({ depth });
+    doc.abilities.move = true;
+    doc.abilities.move_to_another_tree = moveToAnotherTree;
+
+    render(<DocToolBox doc={doc} isCurrentDoc />, { wrapper: AppWrapper });
+
+    const option = await findMoveOption();
+    if (isShown) {
+      expect(option).toBeInTheDocument();
+    } else {
+      expect(option).not.toBeInTheDocument();
+    }
+  });
+});
+
+describe('<DocToolBox /> - deleted doc', () => {
+  // Leave is only offered on the root of the tree.
+  const TreeRoot = ({ doc, children }: PropsWithChildren<{ doc: Doc }>) => {
+    const treeContext = useTreeContextOrNull<Doc>();
+
+    useEffect(() => {
+      treeContext?.setRoot(doc);
+    }, [treeContext, doc]);
+
+    return treeContext?.root ? children : null;
+  };
+
+  test.each([
+    ['shows', null, true],
+    ['hides', '2026-01-01T00:00:00Z', false],
+  ])(
+    '%s Share and Leave when deleted_at is %s',
+    async (_, deletedAt, isShown) => {
+      isFeatureFlagActivatedMock.mockReturnValue(false);
+      useConfigMock.mockReturnValue({ data: {} });
+      const doc = createDoc({ deleted_at: deletedAt });
+
+      render(
+        <AppWrapper>
+          <TreeRoot doc={doc}>
+            <DocToolBox doc={doc} isCurrentDoc />
+          </TreeRoot>
+        </AppWrapper>,
+      );
+
+      await userEvent.click(
+        await screen.findByRole('button', {
+          name: /Open the document options/i,
+        }),
+      );
+      await screen.findByRole('menuitem', { name: 'Copy link' });
+
+      for (const name of ['Share', 'Leave']) {
+        const option = screen.queryByRole('menuitem', { name });
+        if (isShown) {
+          expect(option).toBeInTheDocument();
+        } else {
+          expect(option).not.toBeInTheDocument();
+        }
+      }
+    },
+  );
 });

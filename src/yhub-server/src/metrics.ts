@@ -37,6 +37,7 @@ import {
   RUNS_SERVER,
   RUNS_WORKER,
 } from './config.js';
+import { probeRedis } from './redis-health.js';
 import type { YHub } from './yhub.js';
 
 export const registry = new Registry();
@@ -105,7 +106,7 @@ export const docUpdatesTotal = new Counter({
 
 export const seedDuration = new Histogram({
   name: 'yhub_seed_duration_seconds',
-  help: 'Duration of the soft migrations of a legacy document, from the S3 read to the stream write',
+  help: 'Duration of the soft migrations of a legacy document, from the S3 read to the postgres write',
   labelNames: ['result'] as const,
   buckets: LATENCY_BUCKETS,
   registers: [registry],
@@ -166,8 +167,8 @@ const errStatus = (err: unknown): number | undefined =>
  * Time one of the two callbacks of the auth plugin, without changing what it
  * returns or throws.
  *
- *   ok          it answered, and granted something
- *   denied      it answered no: `null` from `authorize`, a 401/403 thrown
+ *   ok          it answered (authenticate resolved; getDocumentPermissions returned the array)
+ *   denied      it answered no: a 401/403 thrown
  *   unavailable it could not answer (503): the backend, or the legacy store
  *   error       anything else
  *
@@ -185,9 +186,15 @@ export const timedAuth =
     const end = authDuration.startTimer({ phase, endpoint });
     try {
       const result = await callback(...args);
-      end({
-        result: phase === 'authorize' && result == null ? 'denied' : 'ok',
-      });
+      const isDenied =
+        phase === 'authorize' &&
+        (result == null ||
+          (Array.isArray(result) &&
+            result.length > 0 &&
+            (result as Array<{ permissions: unknown }>).every(
+              (r) => r?.permissions == null,
+            )));
+      end({ result: isDenied ? 'denied' : 'ok' });
       return result;
     } catch (err) {
       const status = errStatus(err);
@@ -247,6 +254,53 @@ export const timedBackendRequest = async <T = Response>(
 
 // What is only known by asking yhub, asked at scrape time.
 const registerYhubGauges = (yhub: YHub): void => {
+  // Asked at scrape time rather than set by the watchdog: a gauge nobody has
+  // set yet reads 0, which a freshly started process would report as "cannot
+  // write" until its first check.
+  new Gauge({
+    name: 'yhub_redis_writable',
+    help: 'Whether this process can write to redis (1) or not (0): a failover left its connections on a read-only replica, or redis is unreachable',
+    registers: [registry],
+    async collect() {
+      const state = await probeRedis(yhub.stream.redis, yhub.stream.prefix);
+      this.set(state === 'ok' ? 1 : 0);
+    },
+  });
+
+  // The compute pool serves both halves: the server's syncs and history, the
+  // worker's merges. Read defensively, so that a scrape never fails on it.
+  const computeStats = () => {
+    try {
+      return yhub.computePool?.stats();
+    } catch {
+      return undefined;
+    }
+  };
+  new Gauge({
+    name: 'yhub_compute_threads',
+    help: 'Live threads of the compute pool, out of YHUB_COMPUTE_THREADS',
+    registers: [registry],
+    collect() {
+      this.set(computeStats()?.workers ?? 0);
+    },
+  });
+  new Gauge({
+    name: 'yhub_compute_threads_busy',
+    help: 'Threads of the compute pool computing a task',
+    registers: [registry],
+    collect() {
+      this.set(computeStats()?.busy ?? 0);
+    },
+  });
+  new Gauge({
+    name: 'yhub_compute_queued_tasks',
+    help: 'Compute tasks waiting for a free thread, out of YHUB_COMPUTE_MAX_QUEUE',
+    registers: [registry],
+    collect() {
+      this.set(computeStats()?.queued ?? 0);
+    },
+  });
+
   if (RUNS_SERVER) {
     // `stream.subs` is yhub's own bookkeeping of who listens to which room on
     // this replica — not a published API, and read defensively for that reason:

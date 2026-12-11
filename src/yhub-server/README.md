@@ -85,11 +85,15 @@ It is not a fork of yhub — it is a thin wrapper, written in TypeScript under
     serving perfectly well,
   - `GET /collaboration/ready/v1` → `200 {"status":"ready","checks":{…}}`, or
     `503` with the offending store marked `unreachable`, after asking postgres
-    (`SELECT 1`) and redis (`PING`) in parallel, each with a two second
-    budget. A **readiness** failure takes the pod out of the service endpoints
-    and leaves its siblings serving. The body names the store but never the
-    error: the route is public, and a postgres client will happily put its
-    connection string in the message it raises — that goes to the log instead,
+    (`SELECT 1`) and redis in parallel, each with a two second budget. A
+    **readiness** failure takes the pod out of the service endpoints and leaves
+    its siblings serving. Redis is asked with a write, `SET
+    {prefix}:health:<hostname>` with a 30 s expiry, not a `PING`: after a
+    Sentinel failover the demoted node answers `PING` and keeps yhub's
+    connections, but refuses every update with `READONLY`. That state is
+    reported as `readonly`. The body names the store but never the error: the
+    route is public, and a postgres client will happily put its connection
+    string in the message it raises — that goes to the log instead,
 - mirrors the environment conventions used elsewhere in this repository
   (`*_FILE` secret indirection, `COLLABORATION_SERVER_ORIGIN` allowlist, …).
 
@@ -262,15 +266,50 @@ coordination between them.
 
 `YHUB_TASK_CONCURRENCY` is the other half of that knob — see below.
 
+## Valkey failover
+
+yhub's redis clients only reconnect when their socket drops, and yhub offers no
+way to reconnect them from outside. After a Sentinel failover they can stay on
+the demoted node, which answers `PING` but refuses every update with `READONLY`:
+the server stores nothing and the worker claims nothing, until the process
+restarts.
+
+Every process, in every role, therefore runs a watchdog (`src/redis-watchdog.ts`).
+Every 5 s it writes the same health key as the readiness probe (see above).
+When its own connection is read-only, it opens a fresh connection through the
+same `REDIS` URL and writes there too, giving it 2 s to connect, handshake
+included (a stalled node accepts the connection and never answers):
+
+- the fresh connection can write → the Service now reaches the new primary:
+  the process shuts yhub down (websockets closed with 4503, 5 s to drain, 15 s
+  at most) and exits with 1, and kubernetes restarts it onto the new primary,
+- it cannot → the Service still points at the old node, which with
+  chideat/valkey-operator lasts until the operator relabels the pods (about 90 s
+  in production): a restart would land there again, so the watchdog waits and
+  checks again. Meanwhile the server reports `readonly` and is out of the
+  Service.
+
+An unreachable redis triggers nothing: node-redis reconnects by itself when the
+socket drops. To reproduce a demoted node in the compose stack, where nothing
+restarts the process (a fresh connection lands on the same read-only node):
+
+```bash
+docker compose exec yhub-valkey valkey-cli REPLICAOF 192.0.2.1 6379  # read-only
+docker compose exec yhub-valkey valkey-cli REPLICAOF NO ONE          # writable
+```
+
 ## Tuning
 
-Three numbers this wrapper passes to yhub and one it keeps for itself, all of
+The numbers this wrapper passes to yhub and those it keeps for itself, all of
 them environment variables whose defaults are what Docs ran with before they
 were configurable:
 
 | Variable | Default | What it changes |
 | -------- | ------- | --------------- |
 | `YHUB_TASK_CONCURRENCY` | `5` | Tasks one worker process claims at once |
+| `YHUB_COMPUTE_THREADS` | node cpus − 1 | Threads of the compute pool (see below) |
+| `YHUB_COMPUTE_MAX_QUEUE` | unlimited | Compute tasks that may wait for a free thread |
+| `YHUB_COMPUTE_THREAD_MAX_HEAP_MB` | none | Old-generation heap of each compute thread, in MB |
 | `YHUB_TASK_DEBOUNCE_MS` | `10000` | How long an update waits on the stream before a worker persists it |
 | `YHUB_MIN_MESSAGE_LIFETIME_MS` | `60000` | How long persisted updates stay replayable from redis |
 | `YHUB_BACKEND_REQUEST_TIMEOUT_MS` | `5000` | How long a call to the Docs backend may take before it is given up on |
@@ -366,7 +405,7 @@ connection fails while the backend is merely slow, far above it a hanging
 backend holds the websocket upgrades open again. An upgrade chains up to three
 of these calls, so it may take three times this value before it fails.
 
-All four are refused at startup, like an unknown role, when they are not whole
+All of them are refused at startup, like an unknown role, when they are not whole
 numbers in range (`YHUB_TASK_CONCURRENCY must be an integer >= 1 (got "abc")`):
 `Number()` would otherwise read a typo as `NaN` and hand it to yhub, which
 takes it — a worker that claims nothing, or a stream that is never trimmed,
@@ -375,8 +414,59 @@ kubernetes variable left blank behaves as if it were absent. The effective
 values are logged at startup, next to the role:
 
 ```json
-{"role":"all","server":true,"worker":true,"taskConcurrency":5,"s3Bucket":null,"taskDebounceMs":10000,"minMessageLifetimeMs":60000,"backendRequestTimeoutMs":5000,"msg":"yhub configuration"}
+{"role":"all","server":true,"worker":true,"taskConcurrency":5,"computeThreads":7,"computeMaxQueue":null,"computeThreadMaxHeapMb":null,"s3Bucket":null,"taskDebounceMs":10000,"minMessageLifetimeMs":60000,"backendRequestTimeoutMs":5000,"msg":"yhub configuration"}
 ```
+
+### The compute pool
+
+yhub runs the heavy Yjs work in a pool of worker threads: the merge of a
+compaction, the initial sync of a large document, the history and the
+rollbacks. Updates of 5 kB or less are merged on the main thread. Every thread
+is a V8 isolate with a heap of its own. Without these three settings, yhub:
+
+- sizes the pool from `os.cpus()`, which counts the cores of the **node** and
+  not the pod's share: 7 threads on an 8-core node, 15 on a 16-core one,
+- spawns the threads as load comes and never stops them, so the memory of a
+  busy pod ratchets up and does not come back down,
+- caps neither their heap nor the tasks waiting for one. The pod is bounded by
+  its OOM killer alone, and one oversized document kills the whole process:
+  every websocket of a server, every compaction in progress on a worker.
+
+`YHUB_COMPUTE_THREADS` is how much compute runs in parallel, and how many heaps
+the memory limit of the container has to hold. A worker's compactions beyond
+it wait for a thread, so it also caps what `YHUB_TASK_CONCURRENCY` buys.
+
+`YHUB_COMPUTE_THREAD_MAX_HEAP_MB` turns a document whose merge outgrows the
+heap into the death of one thread: its task fails and the thread is replaced,
+while the process and the other threads carry on. A failed compaction is
+claimed again after `YHUB_TASK_DEBOUNCE_MS`, and fails again for as long as the
+document stays too big.
+
+It bounds the old generation of each thread, and nothing else. The updates a
+thread merges are ArrayBuffers, which live outside the heap: a thread limited
+to 256 MB holds 1.2 GB of them without being stopped. The documents waiting in
+the queue, the young generation of each heap and node itself come on top too.
+`YHUB_COMPUTE_THREADS` times this value is therefore only the old-generation
+subtotal of the threads. Size the memory limit of the container above it plus
+the main thread, with headroom for all of the above, and read the peak of
+`process_resident_memory_bytes` to check. A document big enough is still able
+to get the pod OOM-killed through its buffers: the limit makes that rarer, it
+does not rule it out.
+
+V8 applies `--max-old-space-size` and `--max-heap-size` to every thread, above a
+thread's own limit, so this setting would do nothing next to either flag.
+Setting it while the command line or `NODE_OPTIONS` carries one (quoted or not,
+with one dash or two) is refused at startup; drop the flag.
+
+`YHUB_COMPUTE_MAX_QUEUE` bounds the tasks waiting for a thread, each holding
+its documents in memory meanwhile. A task beyond it is refused: a REST call
+answers 503, the initial sync of a websocket closes with 1013, and a
+compaction is claimed again later. On a worker the queue is
+already bounded by `YHUB_TASK_CONCURRENCY`, so this one is for the servers.
+
+`yhub_compute_threads`, `yhub_compute_threads_busy` and
+`yhub_compute_queued_tasks` show how the pool is used: threads always busy with
+tasks queued means more threads, or more replicas.
 
 ## Document storage (`YHUB_S3_PERSISTENCE`)
 
@@ -503,14 +593,17 @@ the process, and **never** with a document or a user:
 | Metric | Labels | What it tells |
 | ------ | ------ | ------------- |
 | `yhub_ws_connections`, `yhub_rooms` | | Websockets, and documents with at least one, on this replica |
+| `yhub_redis_writable` | | `1` when this process can write to redis, `0` when it cannot: still connected to a replica after a failover, or redis unreachable. Asked at scrape time with the readiness write. Alert on it: a `0` that lasts means the watchdog is waiting for the Service to follow the new primary (see "Valkey failover") |
 | `yhub_auth_duration_seconds` | `phase` (`authenticate`, `authorize`), `endpoint`, `result` (`ok`, `denied`, `unavailable`, `error`) | What admitting a caller costs — backend calls and legacy seed included. It runs on every websocket upgrade, recheck, REST call and fallback poll |
 | `yhub_backend_request_duration_seconds` | `route` (`users_me`, `abilities`, `accesses_me`, `content_updated`), `status` (http status, `timeout`, `error`) | The calls made to the Docs backend |
 | `yhub_backend_requests_inflight` | `route` | Backend calls not answered yet: what piles up when the backend slows down |
 | `yhub_worker_pending_tasks` | | Compactions waiting on the redis queue. One queue for the whole deployment: read it with `max`, never `sum` |
 | `yhub_worker_task_duration_seconds` | `result` (`ok`, `error`) | Duration of the compactions |
 | `yhub_worker_tasks_inflight` | | Compactions running, out of `YHUB_TASK_CONCURRENCY` |
+| `yhub_compute_threads`, `yhub_compute_threads_busy` | | Live threads of the compute pool, out of `YHUB_COMPUTE_THREADS`, and those computing a task |
+| `yhub_compute_queued_tasks` | | Compute tasks waiting for a free thread, out of `YHUB_COMPUTE_MAX_QUEUE` |
 | `yhub_doc_updates_total` | | Compactions that found new content, i.e. `content-updated` notifications |
-| `yhub_seed_duration_seconds` | `result` (`seeded`, `empty`, `failed`) | Soft migrations, from the S3 read to the stream write |
+| `yhub_seed_duration_seconds` | `result` (`seeded`, `empty`, `failed`) | Soft migrations, from the S3 read to the postgres write |
 | `yhub_seeds_inflight`, `yhub_seed_rejected_total` | | Soft migrations running, and refused because the replica was at its maximum |
 | `nodejs_*`, `process_*` | | The node runtime. `nodejs_eventloop_lag_seconds` is the one to watch: one thread serves every socket of a replica |
 
@@ -536,7 +629,7 @@ command of the container has to keep the `--import`.
 | `SENTRY_ENVIRONMENT` | `production` | Environment the events are reported under |
 | `SENTRY_RELEASE` | detected | Release the events are reported under |
 | `SENTRY_TRACES_SAMPLE_RATE` | `0` | Share of the traces that are sent, `0` to `1` |
-| `SENTRY_PROFILES_SAMPLE_RATE` | `0` | Share of the sampled traces that are profiled, `0` to `1` |
+| `SENTRY_PROFILES_SAMPLE_RATE` | `0` | Share of the processes that profile their sampled traces, `0` to `1` |
 
 A rate that is not a number between 0 and 1 is a startup error.
 
@@ -587,11 +680,27 @@ Shared fakes live in `__tests__/_helpers.ts`. `yarn typecheck` type-checks
 yet; the pytest-driven integration suite in `.github/workflows/impress.yml`
 exercises a real collaboration server (built with `yarn build`).
 
+Yarn on the host is optional: the `yhub` dev image ships it with every
+dependency, and its working directory `/app` is this directory. From the
+repository root:
+
+```bash
+docker compose exec yhub yarn <cmd>                                     # yhub running
+DOCKER_USER=$(id -u):$(id -g) docker compose run --rm --no-deps yhub yarn <cmd>  # otherwise
+```
+
+`DOCKER_USER` as the Makefile passes it, or `run` uses uid 1000 and the files
+it writes in the bind-mounted sources (`yarn build`) are not yours. After a
+change to `package.json` or `yarn.lock`, rebuild the image and renew its
+volumes (see "Container image").
+
 ## Container image
 
 The `Dockerfile` has two final stages, like the other services of this
-repository, both fed by a shared `yhub-deps` stage (full install + `src/`) and,
-for production, a `yhub-builder` stage that runs `yarn build`:
+repository. The development one is fed by a `yhub-deps` stage (full install +
+`src/`); the production one takes the output of `yarn build` from the
+`yhub-builder` stage, built on `yhub-deps`, and the dependencies from
+`yhub-production-deps` (`yarn install --production`):
 
 - `yhub-development` — what the `yhub` service of `compose.yml` builds. It
   starts the server through `yarn dev` (nodemon), and compose bind-mounts
@@ -600,13 +709,20 @@ for production, a `yhub-builder` stage that runs `yarn build`:
   `docker compose logs -f yhub`. A type or syntax error stops at
   `app crashed - waiting for file changes` and the next save starts the server
   again,
-- `yhub` — the production image: production dependencies only, the compiled
-  `dist/` copied from the builder, `node dist/server.js`, and the un-privileged
-  user and the entrypoint the other services use (kubernetes runs the pod with
-  `runAsNonRoot`).
+- `yhub` — the production image, on Google's distroless Node image
+  (`gcr.io/distroless/nodejs22-debian13`): production dependencies only, the
+  compiled `dist/` copied from the builder, `node dist/server.js`, and an
+  un-privileged user (kubernetes runs the pod with `runAsNonRoot`). It has no
+  shell, no package manager and only the Debian packages Node needs, which
+  keeps the vulnerability scan of the CI quiet. `node` is on the `PATH`, and
+  there is no entrypoint: a `command` set in kubernetes is the whole command.
+  To look inside a running pod, use an ephemeral container
+  (`kubectl debug --target`).
 
-Both are built **from the repository root**, like every other image here — the
-entrypoint they share lives outside this directory:
+The base image is Debian 13 (trixie) everywhere: the prebuilt binaries of uws,
+the websocket server of yhub, need glibc 2.38 or later and have no musl build.
+
+Both are built **from the repository root**, like every other image here:
 
 ```
 docker build -f src/yhub-server/Dockerfile --target yhub .
@@ -649,6 +765,12 @@ encryption`: append `?sslmode=require` to `POSTGRES`
 `?sslmode=verify-full` when the certificate of the server is signed by an
 authority Node trusts (`NODE_EXTRA_CA_CERTS`). The server, the worker and
 `init-db` all read the same url, so the parameter is set once.
+
+The helm chart runs it as a job, through `node dist/init-db.js
+--attempts=60 --delay-seconds=5` (`src/init-db.ts`): that reruns it until it
+succeeds, since nothing in the chart waits for the postgres server to be up.
+The loop is in Node because the production image has no shell. It is also the
+command to run with that image, which has no yarn either.
 
 From the repository root, `make migrate-yhub` runs it against the dev stack —
 the counterpart of `make migrate` for the Django database. `make bootstrap`
@@ -748,8 +870,8 @@ documents into yhub lazily, on first access:
    (existing docs 10 min, empty docs 60 s, failures 5 min).
 2. If the room is unknown, the legacy object is fetched from S3 whole,
    whatever its size (10 s timeout for the request and its body), decoded,
-   diffed through yhub's compute pool and appended to the room's stream —
-   attributed to the `system` identity with a `migration=s3` custom
+   and stored as a postgres row at the current clock — not appended to the
+   stream — attributed to the `system` identity with a `migration=s3` custom
    attribution. This completes before the websocket upgrade resolves, so the
    initial sync always includes the seeded content. First access to an
    unmigrated document is therefore slower by one S3 round-trip plus one
@@ -758,7 +880,12 @@ documents into yhub lazily, on first access:
    **A seed carries no timestamp.** Its contentmap has `insert`/`delete` and
    `migration=s3` but deliberately no `insertAt`/`deleteAt`: a lazy seed is not
    an editing event, and the only honest timestamps for legacy content are the
-   S3 version times that the full migration writes. Stamping the seed too would
+   S3 version times that the full migration writes. This is why it is a row:
+   yhub stamps every stream message with its stream time when it reads it, and
+   an empty contentmap is no way out either — the row's `contentids` are what
+   the websocket's sync step 2 diffs the client's deletes against, so without
+   them the first editor would be credited with every legacy delete. Stamping
+   the seed would
    put a second `insertAt` on the same ids — persisted contentmaps are merged,
    not de-duplicated — and `activity` would report whichever the (unordered)
    row scan happened to put last. The practical consequence: seeded content
@@ -878,7 +1005,7 @@ The media bucket is versioned, so `{docid}/file` keeps every snapshot Django
 ever wrote — that is the version history the backend used to expose at
 `/documents/{id}/versions/`, and which nothing writes to any more. The lazy seed
 above replays only the newest one, so a soft-migrated document lands in yhub as a
-single `system` change stamped with the migration time and its past is gone.
+single `system` change with no timestamp and its past is gone.
 
 This is what makes the backfill user-visible rather than housekeeping. The
 frontend's version history is built from `activity`, so until a document has been

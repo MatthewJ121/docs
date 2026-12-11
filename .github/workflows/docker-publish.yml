@@ -26,6 +26,11 @@ description: Build and push a container image based on the input arguments provi
         required: false
         default: false
         description: if the image should be pushed on the docker registry
+      trivy_scan:
+        type: boolean
+        required: false
+        default: false
+        description: if the amd64 image should be scanned by trivy (it then replaces the build when not pushing)
       docker_user:
         type: string
         required: false
@@ -36,12 +41,21 @@ description: Build and push a container image based on the input arguments provi
         required: false
         default: ""
         description: "Build arg name to pass first amd64 tag to arm64 build (skips arch-independent build steps)"
+      # The jobs skip themselves rather than the caller skipping this
+      # workflow: the checks of the jobs of a skipped called workflow are
+      # never reported, and the build-amd64 ones are required.
+      skip:
+        type: boolean
+        required: false
+        default: false
+        description: Skip the build, reported as skipped, when nothing the image depends on changed. Ignored when the image is pushed or scanned.
 
 permissions:
   contents: read
 
 jobs:
   meta:
+    if: ${{ !inputs.skip || inputs.should_push || inputs.trivy_scan }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -80,7 +94,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Login to DockerHub
@@ -90,16 +104,22 @@ jobs:
           username: ${{ secrets.DOCKER_HUB_USER }}
           password: ${{ secrets.DOCKER_HUB_PASSWORD }}
       - name: Run trivy scan
-        if: ${{ vars.TRIVY_SCAN_ENABLED == 'true' }}
+        if: ${{ inputs.trivy_scan }}
         uses: numerique-gouv/action-trivy-cache@main
         env:
           DOCKER_USER: ${{ inputs.docker_user }}
         with:
-          docker-build-args: "--target ${{ inputs.target }} -f ${{ inputs.file }}"
+          # Same build args as the publish build below, so the scan checks the
+          # image that would be pushed (with the XL features of the frontend).
+          docker-build-args: >-
+            --target ${{ inputs.target }} -f ${{ inputs.file }}
+            --build-arg DOCKER_USER=${{ inputs.docker_user }}
+            --build-arg PUBLISH_AS_MIT=false
+          docker-context: ${{ inputs.context }}
           docker-image-name: "docker.io/${{ inputs.image_name }}:${{ github.sha }}"
           trivyignores: ./.github/.trivyignore
       - name: Build and push (amd64)
-        if: ${{ inputs.should_push || vars.TRIVY_SCAN_ENABLED != 'true' }}
+        if: ${{ inputs.should_push || !inputs.trivy_scan }}
         uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7
         with:
           context: ${{ inputs.context }}
@@ -129,7 +149,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Login to DockerHub
@@ -171,7 +191,7 @@ jobs:
       digest: ${{ steps.create-manifest.outputs.digest }}
     steps:
       - name: Login to DockerHub
-        uses: docker/login-action@v3
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4
         with:
           username: ${{ secrets.DOCKER_HUB_USER }}
           password: ${{ secrets.DOCKER_HUB_PASSWORD }}

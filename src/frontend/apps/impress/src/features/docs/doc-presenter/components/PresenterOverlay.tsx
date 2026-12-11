@@ -1,4 +1,5 @@
 import { announce, clearAnnouncer } from '@react-aria/live-announcer';
+import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FocusScope } from 'react-aria';
 import { createPortal } from 'react-dom';
@@ -62,8 +63,11 @@ export const PresenterOverlay = ({
   onIndexChange,
 }: PresenterOverlayProps) => {
   const { t } = useTranslation();
+  const { isFullscreen, enter, exit, exitIfOwned, toggle } =
+    useBrowserFullscreen();
   const editor = useEditorStore((state) => state.editor);
   const copyPresenterLink = useCopyPresenterLink(doc.id);
+  const queryClient = useQueryClient();
 
   // Track the floating bar's actions popover state so keyboard shortcuts
   // can avoid closing the presenter while the popover is open.
@@ -148,13 +152,12 @@ export const PresenterOverlay = ({
 
     setIsExportingPdf(true);
     try {
-      await printPresenterSlides(slides);
+      await exit();
+      await printPresenterSlides(slides, { queryClient });
     } finally {
       setIsExportingPdf(false);
     }
-  }, [isExportingPdf, slides]);
-
-  const { isFullscreen, enter, exitIfOwned, toggle } = useBrowserFullscreen();
+  }, [exit, isExportingPdf, queryClient, slides]);
 
   useEffect(() => {
     void enter();

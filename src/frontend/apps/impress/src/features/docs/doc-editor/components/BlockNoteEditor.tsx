@@ -19,11 +19,11 @@ import {
   createReactMathBlockSpec,
   locales as mathLocales,
 } from '@blocknote/math-block';
+import '@blocknote/math-block/style.css';
 import {
   FloatingComposerController,
   FloatingThreadController,
   ReactAudioBlock,
-  ReactFileBlock,
   ReactImageBlock,
   ReactVideoBlock,
   ThreadsSidebar,
@@ -41,8 +41,10 @@ import { useConfig } from '@/core';
 import { useCunninghamTheme } from '@/cunningham';
 import {
   DocsCommentsStyle,
+  InlineNodeCommentsExtension,
   useCommentSidebarStore,
   useComments,
+  useOpenCommentAnchor,
 } from '@/docs/doc-comments';
 import { DocsFindReplaceStyle } from '@/docs/doc-find-replace/styles';
 import { type Doc } from '@/docs/doc-management/types';
@@ -67,6 +69,7 @@ import BlockNoteAI from './AI';
 import { BlockNoteSuggestionMenu } from './BlockNoteSuggestionMenu';
 import { BlockNoteToolbar } from './BlockNoteToolBar/BlockNoteToolbar';
 import { DocsSideMenu } from './DocsSideMenu/DocsSideMenu';
+import { commentEditorSchema } from './commentEditorSchema';
 import {
   CalloutBlock,
   DocChildrenBlock,
@@ -83,6 +86,7 @@ import {
   MentionSearchInlineContent,
   UserMentionInlineContent,
   getPastedDocInterlink,
+  insertPastedDocInterlink,
 } from './custom-inline-content';
 import XLMultiColumn from './xl-multi-column';
 
@@ -94,7 +98,6 @@ const baseBlockNoteSchema = withPageBreak(
     blockSpecs: {
       ...defaultBlockSpecs,
       audio: ReactAudioBlock(),
-      file: ReactFileBlock(),
       image: ReactImageBlock(),
       video: ReactVideoBlock(),
       callout: CalloutBlock(),
@@ -117,6 +120,14 @@ const baseBlockNoteSchema = withPageBreak(
 
 export const blockNoteSchema = (withMultiColumn?.(baseBlockNoteSchema) ||
   baseBlockNoteSchema) as typeof baseBlockNoteSchema;
+
+/**
+ * Let each block pick its direction from its own text, so Hebrew or Arabic
+ * paragraphs read and align right-to-left next to left-to-right ones.
+ */
+export const blockNoteDomAttributes = {
+  blockContent: { dir: 'auto' },
+};
 
 interface BlockNoteEditorProps {
   doc: Doc;
@@ -222,6 +233,8 @@ export const BlockNoteEditor = ({ doc, provider }: BlockNoteEditorProps) => {
 
           labelElement.classList.add('collaboration-cursor-custom__label');
           labelElement.setAttribute('spellcheck', `false`);
+          // Keep the name out of the dir="auto" detection of the block
+          labelElement.setAttribute('dir', 'auto');
           labelElement.setAttribute(
             'style',
             `background-color: ${safeColor};border: 1px solid ${safeColor};`,
@@ -278,23 +291,18 @@ export const BlockNoteEditor = ({ doc, provider }: BlockNoteEditorProps) => {
          * When pasting a bare link to a doc on this same domain, turn it
          * into an interlink instead of a plain link, so it benefits from
          * the title-sync and navigation behaviour of the interlinking system.
+         * Pasted on a selected text, the interlink replaces it and keeps it
+         * as its label.
          */
         const pastedInterlink = getPastedDocInterlink(
           event,
           pasteEditor as DocsBlockNoteEditor,
         );
         if (pastedInterlink?.docId) {
-          editor.insertInlineContent([
-            {
-              type: 'interlinkingLinkInline',
-              props: {
-                docId: pastedInterlink.docId,
-                ...(pastedInterlink.blockId && {
-                  blockId: pastedInterlink.blockId,
-                }),
-              },
-            },
-          ]);
+          insertPastedDocInterlink(
+            pasteEditor as DocsBlockNoteEditor,
+            pastedInterlink,
+          );
           return true;
         }
 
@@ -304,7 +312,12 @@ export const BlockNoteEditor = ({ doc, provider }: BlockNoteEditorProps) => {
         // Highlights the source of code blocks and of the math / diagram
         // blocks' editable LaTeX / Mermaid popups.
         syntaxHighlighter,
-        CommentsExtension({ threadStore, resolveUsers }),
+        CommentsExtension({
+          threadStore,
+          resolveUsers,
+          schema: commentEditorSchema,
+        }),
+        InlineNodeCommentsExtension(),
         ...(aiExtension ? [aiExtension] : []),
       ],
       _tiptapOptions: {
@@ -328,6 +341,7 @@ export const BlockNoteEditor = ({ doc, provider }: BlockNoteEditorProps) => {
       setIdAttribute: true,
       uploadFile,
       schema: blockNoteSchema,
+      domAttributes: blockNoteDomAttributes,
     }),
     [
       aiExtension,
@@ -349,7 +363,9 @@ export const BlockNoteEditor = ({ doc, provider }: BlockNoteEditorProps) => {
 
   useUploadStatus(editor);
 
-  useScrollToBlockAnchor();
+  useScrollToBlockAnchor(editor);
+
+  useOpenCommentAnchor(editor, threadStore, showComments);
 
   useEffect(() => {
     setEditor(editor);
@@ -428,6 +444,7 @@ export const BlockNoteReader = ({
       },
       setIdAttribute: true,
       schema: blockNoteSchema,
+      domAttributes: blockNoteDomAttributes,
       extensions: [
         CommentsExtension({
           threadStore,
@@ -457,7 +474,7 @@ export const BlockNoteReader = ({
 
   useHeadings(editor);
 
-  useScrollToBlockAnchor();
+  useScrollToBlockAnchor(editor);
 
   return (
     <Box>

@@ -14,7 +14,10 @@ COPY ./src/frontend/yarn.lock ./yarn.lock
 COPY ./src/frontend/apps/impress/package.json ./apps/impress/package.json
 COPY ./src/frontend/packages/eslint-plugin-docs/package.json ./packages/eslint-plugin-docs/package.json
 
-RUN yarn install --frozen-lockfile
+# Keep the yarn download cache out of the image (it weighed more than
+# node_modules itself), while still reusing it between local builds
+RUN --mount=type=cache,target=/usr/local/share/.cache/yarn,sharing=locked \
+  yarn install --frozen-lockfile
 
 COPY .dockerignore ./.dockerignore
 COPY ./src/frontend/.prettierrc.js ./.prettierrc.js
@@ -66,7 +69,8 @@ FROM nginx/nginx-unprivileged:alpine3.24 AS frontend-production
 USER root
 RUN apk update && \
   apk upgrade && \
-  rm -rf /var/cache/apk/*
+  rm -rf /var/cache/apk/* && \
+  echo "include /tmp/impress/default.conf;" > /etc/nginx/conf.d/default.conf
 
 # Un-privileged user running the application
 ARG DOCKER_USER
@@ -74,9 +78,13 @@ USER ${DOCKER_USER}
 
 COPY --from=frontend-source /app /app
 
-COPY ./src/frontend/apps/impress/conf/default.conf /etc/nginx/conf.d
+# /docker-entrypoint.sh runs the script, which renders the server of the pages
+# into /tmp/impress/default.conf, included by /etc/nginx/conf.d/default.conf
+COPY ./src/frontend/apps/impress/conf/default.conf.template /etc/nginx/impress/default.conf.template
+COPY --chmod=755 ./src/frontend/apps/impress/conf/render-pages-conf.sh /docker-entrypoint.d/40-render-pages-conf.sh
+
 COPY ./docker/files/usr/local/bin/entrypoint /usr/local/bin/entrypoint
 
-ENTRYPOINT [ "/usr/local/bin/entrypoint" ]
+ENTRYPOINT [ "/usr/local/bin/entrypoint", "/docker-entrypoint.sh" ]
 
 CMD ["nginx", "-g", "daemon off;"]

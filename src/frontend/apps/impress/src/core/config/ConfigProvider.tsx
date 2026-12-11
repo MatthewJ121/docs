@@ -1,7 +1,7 @@
 import { Loader } from '@gouvfr-lasuite/ui-components';
 import Head from 'next/head';
 import Script from 'next/script';
-import { PropsWithChildren, useEffect, useRef } from 'react';
+import { PropsWithChildren, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Box } from '@/components';
@@ -12,7 +12,11 @@ import {
   useCustomTranslations,
   useSynchronizedLanguage,
 } from '@/features/language';
-import { useAnalytics } from '@/libs';
+import { useAnalytics, useRegisterAnalytics } from '@/libs';
+import {
+  loadPostHog,
+  setPostHogCapturePageview,
+} from '@/services/Posthog/loadPostHog';
 import { useSentryStore } from '@/stores/useSentryStore';
 import { isFrontendBehindBackend } from '@/utils/version';
 
@@ -78,16 +82,23 @@ export const ConfigProvider = ({ children }: PropsWithChildren) => {
   }, [conf?.COLLABORATION_LOCAL_DOC_RETENTION_DAYS]);
 
   useEffect(() => {
-    if (!conf?.POSTHOG_KEY || !conf?.POSTHOG_HOST) {
-      return;
-    }
+    setPostHogCapturePageview(conf?.POSTHOG_CAPTURE_PAGEVIEW);
+  }, [conf?.POSTHOG_CAPTURE_PAGEVIEW]);
 
-    const key = conf.POSTHOG_KEY;
-    const host = conf.POSTHOG_HOST;
-    void import('@/services').then(({ PostHogAnalytic }) => {
-      new PostHogAnalytic({ key, host });
-    });
-  }, [conf?.POSTHOG_KEY, conf?.POSTHOG_HOST]);
+  const posthogKey = conf?.POSTHOG_KEY;
+  const posthogHost = conf?.POSTHOG_HOST;
+  const loadAnalytics = useMemo(
+    () =>
+      posthogKey && posthogHost
+        ? (signal: AbortSignal) =>
+            loadPostHog({ key: posthogKey, host: posthogHost }, signal)
+        : undefined,
+    [posthogKey, posthogHost],
+  );
+  const isAnalyticsReady = useRegisterAnalytics({
+    isConfLoaded: !!conf,
+    load: loadAnalytics,
+  });
 
   useEffect(() => {
     const frontendVersion = process.env.NEXT_PUBLIC_APP_VERSION;
@@ -118,7 +129,7 @@ export const ConfigProvider = ({ children }: PropsWithChildren) => {
     }
   }, [conf?.RELEASE_VERSION]);
 
-  if (!conf) {
+  if (!conf || !isAnalyticsReady) {
     return (
       <Box $height="100vh" $width="100vw" $align="center" $justify="center">
         <Loader />

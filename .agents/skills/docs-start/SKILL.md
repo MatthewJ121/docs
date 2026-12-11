@@ -85,7 +85,9 @@ DOCKER_USER=<same as the Makefile> docker compose up -d --force-recreate --renew
   container and fail with "port 3000 is already allocated". Tell the user the
   frontend on :3000 is theirs and was left alone.
 - `mode: undecided`: nothing on :3000, but `src/frontend/node_modules` exists
-  locally. Ask the user whether to run the frontend locally or in Docker.
+  locally and yarn is installed. Ask the user whether to run the frontend
+  locally or in Docker. (Without yarn on the host, the check reports
+  `mode: container` instead: a local frontend needs yarn, the image does not.)
   - Locally: `make run-backend`, then `make run-frontend-development`. That
     target blocks, so start it with `run_in_background`. It stops the
     container and runs `yarn dev`.
@@ -94,6 +96,8 @@ DOCKER_USER=<same as the Makefile> docker compose up -d --force-recreate --renew
 - `mode: container`: `make run`.
 - When the check says the local `node_modules` are out of sync, tell the user
   and offer `cd src/frontend && yarn install`. It mostly hits the yarn cache.
+  The check only runs when yarn is installed; never install yarn to start the
+  stack.
 
 **Already up.** When every backend service is running and answering, the plan
 skips `make run`/`make run-backend` and only recreates what changed. Those
@@ -150,6 +154,10 @@ say "Nothing to do". Then give the user a short summary:
 - **yhub `/collaboration/ready/v1` answers `503`**: its postgres or valkey is
   down (`docker compose ps yhub-postgres yhub-valkey`). If the log names a
   missing relation, run `make migrate-yhub`.
+- **yhub answers `426` "Outdated client" or behaves like another branch**:
+  on Windows the bind mount sends nodemon no file events, so `dist/` keeps
+  the code of the branch it was last built on. `docker compose restart yhub`
+  rebuilds it (`yarn build && yarn start`).
 - **Edits to `docker/auth/realm.json` have no effect** (`invalid_scope`,
   `client_not_found`): Keycloak imports the realm only once, and its
   `kc_postgresql` keeps it in an anonymous volume. Run `docker compose up -d
